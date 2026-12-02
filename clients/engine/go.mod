@@ -3,7 +3,7 @@ module github.com/zishang520/socket.io/clients/engine/v3
 go 1.26.0
 
 require (
-	github.com/gorilla/websocket v1.5.3
+	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/quic-go/quic-go v0.62.0
 	github.com/quic-go/webtransport-go v0.13.0
 	github.com/zishang520/socket.io/parsers/engine/v3 v3.0.6
