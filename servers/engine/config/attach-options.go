@@ -30,10 +30,10 @@ type (
 		// name of the path to capture
 		path types.Optional[string]
 
-		// destroy unhandled upgrade requests
+		// Retained for compatibility; Go HTTP routing does not use this option.
 		destroyUpgrade types.Optional[bool]
 
-		// milliseconds after which unhandled requests are ended
+		// Retained for compatibility; Go HTTP routing does not use this option.
 		destroyUpgradeTimeout types.Optional[time.Duration]
 
 		// Whether we should add a trailing slash to the request path.
@@ -41,6 +41,7 @@ type (
 	}
 )
 
+// DefaultAttachOptions returns unset options. Attachment applies its own defaults.
 func DefaultAttachOptions() *AttachOptions {
 	return &AttachOptions{}
 }
@@ -84,7 +85,7 @@ func (a *AttachOptions) Path() string {
 	return a.path.Get()
 }
 
-// destroy unhandled upgrade requests
+// SetDestroyUpgrade retains the option for compatibility. It has no effect on Go HTTP routing.
 func (a *AttachOptions) SetDestroyUpgrade(destroyUpgrade bool) {
 	a.destroyUpgrade = types.NewSome(destroyUpgrade)
 }
@@ -99,7 +100,7 @@ func (a *AttachOptions) DestroyUpgrade() bool {
 	return a.destroyUpgrade.Get()
 }
 
-// milliseconds after which unhandled requests are ended
+// SetDestroyUpgradeTimeout retains the option for compatibility. It has no effect on Go HTTP routing.
 func (a *AttachOptions) SetDestroyUpgradeTimeout(destroyUpgradeTimeout time.Duration) {
 	a.destroyUpgradeTimeout = types.NewSome(destroyUpgradeTimeout)
 }

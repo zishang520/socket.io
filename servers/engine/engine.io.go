@@ -26,13 +26,14 @@ var (
 )
 
 func New(server any, args ...any) Server {
-	switch s := server.(type) {
-	case *types.HttpServer:
-		return Attach(s, append(args, nil)[0])
-	case any:
-		return NewServer(s)
+	if s, ok := server.(*types.HttpServer); ok {
+		var options any
+		if len(args) > 0 {
+			options = args[0]
+		}
+		return Attach(s, options)
 	}
-	return NewServer(nil)
+	return NewServer(server)
 }
 
 // Creates an http.Server exclusively used for WS upgrades.

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,103 @@ import (
 	"github.com/zishang520/socket.io/servers/engine/v3/transports"
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
+
+func TestPollingPostPreparationRetainsAsyncHTTPHandler(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(strconv.FormatBool(http2), func(t *testing.T) {
+			opts := config.DefaultServerOptions()
+			opts.SetPingInterval(time.Hour)
+			opts.SetPingTimeout(time.Hour)
+			server := engine.NewServer(opts)
+			middlewareDone := make(chan struct{})
+			closeNotifications := make(chan struct{})
+			releaseNotifications := sync.OnceFunc(func() { close(closeNotifications) })
+			t.Cleanup(releaseNotifications)
+			server.Use(func(ctx *types.HttpContext, next func(error)) {
+				if ctx.Method() == http.MethodPost {
+					_ = ctx.Once("close", func(...any) { <-closeNotifications })
+					go func() { defer close(middlewareDone); next(nil) }()
+				} else {
+					next(nil)
+				}
+			})
+			connected := make(chan engine.Socket, 1)
+			_ = server.Once("connection", func(args ...any) { connected <- args[0].(engine.Socket) })
+			entered, returned := make(chan struct{}), make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			_ = server.On("headers", func(args ...any) {
+				if args[1].(*types.HttpContext).Method() == http.MethodPost {
+					close(entered)
+					<-resume
+				}
+			})
+			cancelRequest := make(chan context.CancelFunc, 1)
+			writers := make(chan *responseLifecycleWriter, 1)
+			network := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					ctx, cancel := context.WithCancel(r.Context())
+					defer cancel()
+					defer close(returned)
+					cancelRequest <- cancel
+					r = r.WithContext(ctx)
+					guard := &responseLifecycleWriter{ResponseWriter: w, returned: returned}
+					writers <- guard
+					w = guard
+				}
+				server.ServeHTTP(w, r)
+			}))
+			network.EnableHTTP2 = http2
+			network.StartTLS()
+			t.Cleanup(func() { release(); server.Close(); network.Close() })
+			client := network.Client()
+			client.Timeout = 2 * time.Second
+			endpoint := network.URL + "/engine.io/?EIO=4&transport=polling"
+			response, err := client.Get(endpoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+			socket := <-connected
+			closed := make(chan struct{})
+			_ = socket.Once("close", func(...any) { close(closed) })
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				response, err := client.Post(endpoint+"&sid="+socket.Id(), "text/plain", strings.NewReader("4payload"))
+				if err == nil {
+					_, _ = io.Copy(io.Discard, response.Body)
+					_ = response.Body.Close()
+				}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("POST did not reach response preparation")
+			}
+			(<-cancelRequest)()
+			select {
+			case <-returned:
+				t.Error("asynchronous HTTP handler returned during POST response preparation")
+			case <-time.After(30 * time.Millisecond):
+			}
+			release()
+			<-finished
+			<-returned
+			<-middlewareDone
+			if (<-writers).late.Load() {
+				t.Error("POST accessed ResponseWriter after its HTTP handler returned")
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Error("canceled POST did not close its engine session")
+			}
+			releaseNotifications()
+		})
+	}
+}
 
 type responseLifecyclePollingBuilder struct {
 	transports.PollingBuilder
@@ -40,7 +138,7 @@ type responseLifecyclePolling struct {
 
 func (p *responseLifecyclePolling) DoWrite(ctx *types.HttpContext, data types.BufferInterface, _ *packet.Options, callback func(error)) {
 	go func() {
-		headers := ctx.ResponseHeaders()
+		headers := types.NewParameterBag(ctx.ResponseHeaders())
 		headers.Set("Content-Type", "text/plain; charset=UTF-8")
 		headers.Set("Content-Length", strconv.Itoa(data.Len()))
 		p.Emit("headers", headers, ctx)

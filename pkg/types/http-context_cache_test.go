@@ -1,41 +1,17 @@
 package types
 
 import (
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 )
 
-func TestHttpContextGettersCacheIndependentFirstReads(t *testing.T) {
-	req := httptest.NewRequest("get", "/initial?value=initial", nil)
-	req.Host = "initial.example"
-	req.Header.Set("User-Agent", "initial-agent")
-	rec := httptest.NewRecorder()
-	ctx := NewHttpContext(rec, req)
+func TestHttpContextRequestBagsCacheIndependentFirstReads(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/initial?value=initial", nil)
+	ctx := NewHttpContext(httptest.NewRecorder(), req)
 	t.Cleanup(ctx.Flush)
 
-	if got := ctx.Method(); got != http.MethodGet {
-		t.Fatalf("Method = %q, want GET", got)
-	}
-	req.Method = http.MethodPost
-	req.Host = " next.example:8443 "
-	if got := ctx.Host(); got != "next.example" {
-		t.Fatalf("Host cached before its first read: %q", got)
-	}
-	req.Host = "later.example"
-	req.URL.Path = "/next/path/"
-	if got := ctx.Path(); got != "next/path" {
-		t.Fatalf("Path cached before its first read: %q", got)
-	}
-	req.URL.Path = "/later/path/"
-	req.Header.Set("User-Agent", "next-agent")
-	if got := ctx.UserAgent(); got != "next-agent" {
-		t.Fatalf("UserAgent cached before its first read: %q", got)
-	}
-	req.Header.Set("User-Agent", "later-agent")
 	req.URL.RawQuery = "value=next"
 	query := ctx.Query()
 	if got := query.Peek("value"); got != "next" {
@@ -51,93 +27,118 @@ func TestHttpContextGettersCacheIndependentFirstReads(t *testing.T) {
 	if got := headers.Peek("X-Value"); got != "aliased" {
 		t.Fatalf("Headers lost its request map alias: %q", got)
 	}
+	headers.Set("X-Added", "from-bag")
+	if got := req.Header.Get("X-Added"); got != "from-bag" {
+		t.Fatalf("Headers writes lost their request map alias: %q", got)
+	}
 	req.Header = http.Header{"X-Value": {"replacement"}}
-	rec.Header().Set("X-Response", "next")
-	responseHeaders := ctx.ResponseHeaders()
-	if got := responseHeaders.Peek("X-Response"); got != "next" {
-		t.Fatalf("ResponseHeaders cached before its first read: %q", got)
-	}
-	responseHeaders.Set("X-Response", "aliased")
-	if got := rec.Header().Get("X-Response"); got != "aliased" {
-		t.Fatalf("ResponseHeaders lost its response map alias: %q", got)
-	}
 
-	if ctx.Method() != http.MethodGet || ctx.Host() != "next.example" || ctx.Path() != "next/path" || ctx.UserAgent() != "next-agent" {
-		t.Error("request metadata changed after its first read")
-	}
 	if ctx.Query() != query || query.Peek("value") != "next" {
 		t.Error("Query changed after its first read")
 	}
-	if ctx.Headers() != headers || headers.Peek("X-Value") != "aliased" || ctx.ResponseHeaders() != responseHeaders {
-		t.Error("header getters replaced their cached bags")
-	}
-	if got := ctx.PathInfo(); got != "/later/path/" {
-		t.Errorf("PathInfo must keep reading the current request path, got %q", got)
+	if ctx.Headers() != headers || headers.Peek("X-Value") != "aliased" {
+		t.Error("Headers replaced its cached bag")
 	}
 }
 
-type countedHttpContextHeaderWriter struct {
-	http.ResponseWriter
-	calls      atomic.Int32
-	panicValue any
-}
-
-func (w *countedHttpContextHeaderWriter) Header() http.Header {
-	w.calls.Add(1)
-	if w.panicValue != nil {
-		panic(w.panicValue)
-	}
-	return w.ResponseWriter.Header()
-}
-
-func TestHttpContextResponseHeadersInitializesOnceConcurrently(t *testing.T) {
-	writer := &countedHttpContextHeaderWriter{ResponseWriter: httptest.NewRecorder()}
-	ctx := NewHttpContext(writer, httptest.NewRequest(http.MethodGet, "/", nil))
+func TestHttpContextRequestMetadataReadsCurrentRequest(t *testing.T) {
+	req := httptest.NewRequest("get", "/initial/", nil)
+	req.Header.Set("User-Agent", "initial-agent")
+	ctx := NewHttpContext(httptest.NewRecorder(), req)
 	t.Cleanup(ctx.Flush)
-	if count := writer.calls.Load(); count != 0 {
-		t.Fatalf("constructor read response headers %d times", count)
+
+	if ctx.Method() != http.MethodGet || ctx.UserAgent() != "initial-agent" {
+		t.Fatal("request metadata did not reflect the initial request")
 	}
-	var results [16]*ParameterBag
-	start := make(chan struct{})
+
+	req.Method = http.MethodPost
+	req.Header.Set("User-Agent", "next-agent")
+	if got := ctx.Method(); got != http.MethodPost {
+		t.Errorf("Method = %q, want POST", got)
+	}
+	if got := ctx.UserAgent(); got != "next-agent" {
+		t.Errorf("UserAgent = %q, want next-agent", got)
+	}
+}
+
+func TestHttpContextUserAgentSharesHeaderSynchronization(t *testing.T) {
+	ctx := NewHttpContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	t.Cleanup(ctx.Flush)
+	ctx.Headers().Set("User-Agent", "initial")
+	ctx.Headers().Add("User-Agent", "second")
+	if got := ctx.UserAgent(); got != "initial" {
+		t.Fatalf("UserAgent = %q, want first header value initial", got)
+	}
+
 	var workers sync.WaitGroup
-	for worker := range results {
-		workers.Go(func() {
-			<-start
-			results[worker] = ctx.ResponseHeaders()
-		})
-	}
+	start := make(chan struct{})
+	workers.Go(func() {
+		<-start
+		for range 1000 {
+			ctx.Headers().Set("User-Agent", "updated")
+		}
+	})
+	workers.Go(func() {
+		<-start
+		for range 1000 {
+			_ = ctx.UserAgent()
+		}
+	})
 	close(start)
 	workers.Wait()
-	if count := writer.calls.Load(); count != 1 {
-		t.Fatalf("response headers initialized %d times, want 1", count)
-	}
-	for _, result := range results {
-		if result == nil || result != results[0] {
-			t.Fatal("concurrent readers received different response header bags")
-		}
+	if got := ctx.UserAgent(); got != "updated" {
+		t.Fatalf("UserAgent = %q, want updated", got)
 	}
 }
 
-func TestHttpContextResponseHeadersReplaysInitializationPanic(t *testing.T) {
-	panicValue := errors.New("test Header panic")
-	writer := &countedHttpContextHeaderWriter{
-		ResponseWriter: httptest.NewRecorder(),
-		panicValue:     panicValue,
-	}
-	ctx := NewHttpContext(writer, httptest.NewRequest(http.MethodGet, "/", nil))
-	t.Cleanup(ctx.Flush)
-	for range 3 {
-		func() {
-			defer func() {
-				if got := recover(); got != panicValue {
-					t.Errorf("getter panic = %v, want the original value %v", got, panicValue)
+func TestHttpContextConcurrentResponseHeaderReads(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		name := "HTTP1"
+		if http2 {
+			name = "HTTP2"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx := NewHttpContext(w, r)
+				defer ctx.Flush()
+				ctx.ResponseHeaders().Set("X-Value", "initial")
+
+				var workers sync.WaitGroup
+				start := make(chan struct{})
+				for range 2 {
+					workers.Go(func() {
+						<-start
+						for range 1000 {
+							if got := ctx.ResponseHeaders().Get("X-Value"); got != "initial" {
+								t.Errorf("X-Value = %q, want initial", got)
+							}
+						}
+					})
 				}
-			}()
-			ctx.ResponseHeaders()
-			t.Error("getter did not replay its initialization panic")
-		}()
-	}
-	if count := writer.calls.Load(); count != 1 {
-		t.Fatalf("panicking initializer ran %d times, want 1", count)
+				close(start)
+				workers.Wait()
+				if _, err := ctx.Write(nil); err != nil {
+					t.Errorf("Write: %v", err)
+				}
+			}))
+			server.EnableHTTP2 = http2
+			if http2 {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			t.Cleanup(server.Close)
+			response, err := server.Client().Get(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			if (response.ProtoMajor == 2) != http2 {
+				t.Fatalf("unexpected protocol: %s", response.Proto)
+			}
+			if got := response.Header.Get("X-Value"); got != "initial" {
+				t.Fatalf("response X-Value = %q, want initial", got)
+			}
+		})
 	}
 }

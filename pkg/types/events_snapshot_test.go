@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -125,33 +126,39 @@ func (l *subscriptionListener) call(...any) {
 	*l.calls = append(*l.calls, l.name)
 }
 
-func TestSubscribeDistinguishesMethodReceivers(t *testing.T) {
-	e := NewEventEmitter()
-	var calls []string
-	first := &subscriptionListener{name: "first", calls: &calls}
-	second := &subscriptionListener{name: "second", calls: &calls}
-	stopFirst := Subscribe(e, "event", first.call)
-	stopSecond := Subscribe(e, "event", second.call)
-	stopSecond()
-	stopSecond()
-	e.Emit("event")
-	if !slices.Equal(calls, []string{"first"}) {
-		t.Fatalf("callbacks after removing second = %v, want [first]", calls)
-	}
-	stopFirst()
-	if e.ListenerCount("event") != 0 {
-		t.Fatal("first subscription was not removed")
+func TestOnWithCancelDistinguishesMethodReceivers(t *testing.T) {
+	for name, e := range map[string]EventEmitter{
+		"native":   NewEventEmitter(),
+		"embedded": &struct{ EventEmitter }{EventEmitter: NewEventEmitter()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls []string
+			first := &subscriptionListener{name: "first", calls: &calls}
+			second := &subscriptionListener{name: "second", calls: &calls}
+			stopFirst := e.OnWithCancel("event", first.call)
+			stopSecond := e.OnWithCancel("event", second.call)
+			stopSecond()
+			stopSecond()
+			e.Emit("event")
+			if !slices.Equal(calls, []string{"first"}) {
+				t.Fatalf("callbacks after removing second = %v, want [first]", calls)
+			}
+			stopFirst()
+			if e.ListenerCount("event") != 0 {
+				t.Fatal("first subscription was not removed")
+			}
+		})
 	}
 }
 
-func TestSubscribePreservesOtherRegistrations(t *testing.T) {
+func TestOnWithCancelPreservesOtherRegistrations(t *testing.T) {
 	e := NewEventEmitter()
 	calls := 0
 	listener := func(...any) { calls++ }
 	_ = e.On("event", listener)
 	_ = e.Once("event", listener)
-	stopFirst := Subscribe(e, "event", listener)
-	stopSecond := Subscribe(e, "event", listener)
+	stopFirst := e.OnWithCancel("event", listener)
+	stopSecond := e.OnWithCancel("event", listener)
 	stopSecond()
 	e.Emit("event")
 	stopFirst()
@@ -162,13 +169,13 @@ func TestSubscribePreservesOtherRegistrations(t *testing.T) {
 	}
 }
 
-func TestSubscribeCleanupAfterClear(t *testing.T) {
+func TestOnWithCancelCleanupAfterClear(t *testing.T) {
 	e := NewEventEmitter()
 	calls := 0
 	listener := func(...any) { calls++ }
-	stop := Subscribe(e, "event", listener)
+	stop := e.OnWithCancel("event", listener)
 	e.Clear()
-	_ = Subscribe(e, "event", listener)
+	_ = e.OnWithCancel("event", listener)
 	stop()
 	e.Emit("event")
 	if calls != 1 || e.ListenerCount("event") != 1 {
@@ -176,15 +183,15 @@ func TestSubscribeCleanupAfterClear(t *testing.T) {
 	}
 }
 
-func TestSubscribeRemovalKeepsEmitSnapshot(t *testing.T) {
+func TestOnWithCancelRemovalKeepsEmitSnapshot(t *testing.T) {
 	e := NewEventEmitter()
 	var calls []string
 	var stopSecond Callable
-	_ = Subscribe(e, "event", func(...any) {
+	_ = e.OnWithCancel("event", func(...any) {
 		calls = append(calls, "first")
 		stopSecond()
 	})
-	stopSecond = Subscribe(e, "event", func(...any) { calls = append(calls, "second") })
+	stopSecond = e.OnWithCancel("event", func(...any) { calls = append(calls, "second") })
 	e.Emit("event")
 	e.Emit("event")
 	if !slices.Equal(calls, []string{"first", "second", "first"}) {
@@ -192,9 +199,9 @@ func TestSubscribeRemovalKeepsEmitSnapshot(t *testing.T) {
 	}
 }
 
-func TestSubscribeConcurrentCleanup(t *testing.T) {
+func TestOnWithCancelConcurrentCleanup(t *testing.T) {
 	e := NewEventEmitter()
-	stop := Subscribe(e, "event", func(...any) {})
+	stop := e.OnWithCancel("event", func(...any) {})
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(stop)
@@ -203,34 +210,48 @@ func TestSubscribeConcurrentCleanup(t *testing.T) {
 	if e.ListenerCount("event") != 0 {
 		t.Fatal("subscription remained after concurrent cleanup")
 	}
-	Subscribe(e, "missing", nil)()
+	e.OnWithCancel("missing", nil)()
 	if e.Listeners("missing") != nil {
 		t.Fatal("nil listener created an event")
 	}
 }
 
-type subscriptionEmitter struct {
-	EventEmitter
-	registrations int
-	removals      int
+func TestOnceWithCancelPreservesOtherRegistrations(t *testing.T) {
+	e := NewEventEmitter()
+	calls := 0
+	listener := func(...any) { calls++ }
+	_ = e.On("event", listener)
+	stopFirst := e.OnceWithCancel("event", listener)
+	stopSecond := e.OnceWithCancel("event", listener)
+	stopFirst()
+	stopFirst()
+	e.Emit("event")
+	stopSecond()
+	e.Emit("event")
+	if calls != 3 || e.ListenerCount("event") != 1 {
+		t.Fatalf("calls=%d listeners=%d, want 3 and the original On listener", calls, e.ListenerCount("event"))
+	}
+	e.OnceWithCancel("missing", nil)()
+	if e.Listeners("missing") != nil {
+		t.Fatal("nil listener created an event")
+	}
 }
 
-func (e *subscriptionEmitter) On(evt EventName, listeners ...EventListener) error {
-	e.registrations++
-	return e.EventEmitter.On(evt, listeners...)
-}
-
-func (e *subscriptionEmitter) RemoveListener(evt EventName, listener EventListener) bool {
-	e.removals++
-	return e.EventEmitter.RemoveListener(evt, listener)
-}
-
-func TestSubscribeUsesCustomEmitterMethods(t *testing.T) {
-	e := &subscriptionEmitter{EventEmitter: NewEventEmitter()}
-	stop := Subscribe(e, "event", func(...any) {})
+func TestOnceWithCancelConcurrentAndReentrantEmit(t *testing.T) {
+	e := NewEventEmitter()
+	var calls atomic.Int32
+	stop := e.OnceWithCancel("event", func(...any) {
+		calls.Add(1)
+		e.Emit("event")
+	})
+	var workers sync.WaitGroup
+	for range 32 {
+		workers.Go(func() { e.Emit("event") })
+	}
+	workers.Wait()
 	stop()
-	if e.registrations != 1 || e.removals != 1 || e.ListenerCount("event") != 0 {
-		t.Fatalf("registrations=%d removals=%d remaining=%d", e.registrations, e.removals, e.ListenerCount("event"))
+	if calls.Load() != 1 || e.ListenerCount("event") != 0 {
+		t.Fatalf("calls=%d listeners=%d", calls.Load(), e.ListenerCount("event"))
 	}
 }
 

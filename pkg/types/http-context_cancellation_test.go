@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -73,8 +72,6 @@ func TestHttpContextFlushBeforeRequestCancellation(t *testing.T) {
 	defer cancel()
 	request := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(parent)
 	ctx := NewHttpContext(httptest.NewRecorder(), request)
-	var cleanups atomic.Int32
-	ctx.Cleanup = func() { cleanups.Add(1) }
 	closed := make(chan error, 2)
 	_ = ctx.On("close", func(args ...any) {
 		err, _ := args[0].(error)
@@ -96,39 +93,27 @@ func TestHttpContextFlushBeforeRequestCancellation(t *testing.T) {
 		t.Fatal("request cancellation repeated the close event after Flush")
 	case <-time.After(25 * time.Millisecond):
 	}
-	if got := cleanups.Load(); got != 1 {
-		t.Fatalf("Cleanup ran %d times, want 1", got)
-	}
 }
 
-func TestHttpContextCancellationCleanupCanReenterFlush(t *testing.T) {
+func TestHttpContextCancellationCloseListenerCanReenterFlush(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	request := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(parent)
 	ctx := NewHttpContext(httptest.NewRecorder(), request)
-	finished := make(chan struct{})
-	ctx.Cleanup = func() {
-		ctx.Flush()
-		close(finished)
-	}
 	closed := make(chan error, 1)
 	_ = ctx.Once("close", func(args ...any) {
+		ctx.Flush()
 		err, _ := args[0].(error)
 		closed <- err
 	})
 	// Publish the callback before cancellation can execute it.
 	cancel()
 	select {
-	case <-finished:
-	case <-time.After(time.Second):
-		t.Fatal("cancellation Cleanup could not reenter Flush")
-	}
-	select {
 	case err := <-closed:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("request cancellation close error = %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("request cancellation did not emit close")
+		t.Fatal("cancellation close listener could not reenter Flush")
 	}
 }

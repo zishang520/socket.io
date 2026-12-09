@@ -60,7 +60,7 @@ func (c *Cors) IsOriginAllowed(origin string, allowedOrigin any) bool {
 }
 
 // setCorsHeaderList accepts the two public header-list forms and omits empty lists.
-func setCorsHeaderList(headers *ParameterBag, key string, value any) {
+func setCorsHeaderList(headers http.Header, key string, value any) {
 	switch values := value.(type) {
 	case string:
 		if len(values) > 0 {
@@ -73,39 +73,50 @@ func setCorsHeaderList(headers *ParameterBag, key string, value any) {
 	}
 }
 
-func parseVary(vary string) map[string]struct{} {
-	end := 0
-	start := 0
-	list := make(map[string]struct{})
+func setCorsVary(headers http.Header, vary []string) {
+	current := headers.Values("Vary")
+	if len(current) == 0 {
+		headers.Set("Vary", strings.Join(vary, ", "))
+		return
+	}
 
-	// gather tokens
-	for i, l := 0, len(vary); i < l; i++ {
-		switch vary[i] {
-		case ' ': /*   */
-			if start == end {
-				end = i + 1
-				start = end
+	fields := make([]string, 0, 8)
+	seen := make(map[string]struct{})
+	for _, line := range current {
+		for field := range strings.SplitSeq(line, ",") {
+			field = strings.TrimSpace(field)
+			if field == "*" {
+				headers.Set("Vary", "*")
+				return
 			}
-		case ',': /* , */
-			list[vary[start:end]] = struct{}{}
-			end = i + 1
-			start = end
-		default:
-			end = i + 1
+			key := strings.ToLower(field)
+			if _, ok := seen[key]; !ok && field != "" {
+				fields = append(fields, field)
+				seen[key] = struct{}{}
+			}
 		}
 	}
-
-	if end := vary[start:end]; len(end) > 0 {
-		// final token
-		list[end] = struct{}{}
+	for _, field := range vary {
+		key := strings.ToLower(field)
+		if _, ok := seen[key]; !ok && field != "" {
+			fields = append(fields, field)
+			seen[key] = struct{}{}
+		}
 	}
-
-	return list
+	headers.Set("Vary", strings.Join(fields, ", "))
 }
 
 func CorsMiddleware(options *Cors, ctx *HttpContext, next func(error)) {
+	if applyCors(options, ctx) {
+		next(nil)
+	}
+}
+
+// applyCors releases response ownership before the middleware continuation runs.
+func applyCors(options *Cors, ctx *HttpContext) bool {
 	method := ctx.Method()
-	requestOrigin := ctx.Headers().Peek("Origin")
+	requestHeaders := ctx.Headers()
+	requestOrigin := requestHeaders.Peek("Origin")
 	origin, fixed := options.Origin.(string)
 	vary := make([]string, 0, 2)
 	var allowedOrigin string
@@ -121,7 +132,12 @@ func CorsMiddleware(options *Cors, ctx *HttpContext, next func(error)) {
 		}
 	}
 
-	// Resolve the origin callback before accessing or changing response headers.
+	// The origin callback may wait for cancellation. Claim the response only
+	// after it returns, before accessing headers that belong to the HTTP handler.
+	if !ctx.BeginResponse() {
+		return false
+	}
+	defer ctx.EndResponse()
 	headers := ctx.ResponseHeaders()
 	if allowedOrigin != "" {
 		headers.Set("Access-Control-Allow-Origin", allowedOrigin)
@@ -141,7 +157,7 @@ func CorsMiddleware(options *Cors, ctx *HttpContext, next func(error)) {
 			allowedHeaders = options.Headers
 		}
 		if allowedHeaders == nil {
-			if requested := ctx.Headers().Peek("Access-Control-Request-Headers"); requested != "" {
+			if requested := requestHeaders.Peek("Access-Control-Request-Headers"); requested != "" {
 				headers.Set("Access-Control-Allow-Headers", requested)
 				vary = append(vary, "Access-Control-Request-Headers")
 			}
@@ -155,27 +171,20 @@ func CorsMiddleware(options *Cors, ctx *HttpContext, next func(error)) {
 		setCorsHeaderList(headers, "Access-Control-Expose-Headers", options.ExposedHeaders)
 	}
 
-	if current := headers.Peek("Vary"); current == "*" {
-		headers.Set("Vary", "*")
-	} else if len(vary) > 0 {
-		values := parseVary(current)
-		for _, value := range vary {
-			values[value] = struct{}{}
-		}
-		keys := make([]string, 0, len(values))
-		for value := range values {
-			keys = append(keys, value)
-		}
-		headers.Set("Vary", strings.Join(keys, ", "))
+	if len(vary) > 0 {
+		setCorsVary(headers, vary)
 	}
 
 	if method == http.MethodOptions && !options.PreflightContinue {
 		headers.Set("Content-Length", "0")
-		_ = ctx.SetStatusCode(options.OptionsSuccessStatus)
-		_, _ = ctx.Write(nil)
-		return
+		status := options.OptionsSuccessStatus
+		if status < minStatusCode || status > maxStatusCode {
+			status = http.StatusOK
+		}
+		_, _ = ctx.WriteResponse(status, nil)
+		return false
 	}
-	next(nil)
+	return true
 }
 
 var defaultCors = &Cors{
@@ -185,24 +194,26 @@ var defaultCors = &Cors{
 	OptionsSuccessStatus: 204,
 }
 
+// MiddlewareWrapper applies defaults to a request-local copy of options.
+// Configuration and its slices must not be mutated concurrently with requests.
 func MiddlewareWrapper(options *Cors) func(*HttpContext, func(error)) {
 	if options == nil {
 		options = defaultCors
-	} else {
-		if options.Origin == nil {
-			options.Origin = "*"
-		}
-
-		if options.Methods == nil {
-			options.Methods = `GET,HEAD,PUT,PATCH,POST,DELETE`
-		}
-
-		if options.OptionsSuccessStatus == 0 {
-			options.OptionsSuccessStatus = http.StatusNoContent
-		}
 	}
-
 	return func(ctx *HttpContext, next func(error)) {
-		CorsMiddleware(options, ctx, next)
+		settings := *options
+		if settings.Origin == nil {
+			settings.Origin = defaultCors.Origin
+		}
+
+		if settings.Methods == nil {
+			settings.Methods = defaultCors.Methods
+		}
+
+		if settings.OptionsSuccessStatus == 0 {
+			settings.OptionsSuccessStatus = defaultCors.OptionsSuccessStatus
+		}
+
+		CorsMiddleware(&settings, ctx, next)
 	}
 }

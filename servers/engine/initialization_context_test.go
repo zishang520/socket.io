@@ -116,9 +116,6 @@ func TestHeartbeatSurvivesRequestContextTimeoutDuringInitialization(t *testing.T
 				readinessWrite(t, peer, "3")
 			}
 			readinessWait(t, heartbeat, "heartbeat after HTTP request timeout")
-			if conn.Request().TakeTransportReady() != nil {
-				t.Error("completed initialization retained its readiness callback")
-			}
 			if got := conn.ListenerCount("close"); got != closeListeners {
 				t.Errorf("completed initialization changed close listeners: got %d, want %d", got, closeListeners)
 			}

@@ -26,6 +26,7 @@ func NewHTTPClient(options ...ClientOption) *HTTPClient {
 	client := resty.New()
 
 	// Add decompresser into Resty
+	client.AddContentDecompresser("deflate", decompressDeflate)
 	client.AddContentDecompresser("br", decompressBrotli)
 	client.AddContentDecompresser("zstd", decompressZstd)
 

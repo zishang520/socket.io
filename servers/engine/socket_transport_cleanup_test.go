@@ -14,8 +14,8 @@ type pausedSocketCloseRegistration struct {
 	resume  <-chan struct{}
 }
 
-func (t *pausedSocketCloseRegistration) Once(event types.EventName, listeners ...types.EventListener) error {
-	err := t.Transport.Once(event, listeners...)
+func (t *pausedSocketCloseRegistration) On(event types.EventName, listeners ...types.EventListener) error {
+	err := t.Transport.On(event, listeners...)
 	if event == "close" {
 		close(t.entered)
 		<-t.resume
@@ -36,7 +36,7 @@ func TestSocketCloseDuringTransportListenerRegistration(t *testing.T) {
 			return nil, err
 		}
 		observed = transport
-		_ = ctx.Websocket.Once("close", func(...any) { close(rawClosed) })
+		_ = ctx.Websocket.Load().Once("close", func(...any) { close(rawClosed) })
 		return &pausedSocketCloseRegistration{Transport: transport, entered: entered, resume: resume}, nil
 	}
 	peer, handled := initializationTimeoutClient(t, server, release)

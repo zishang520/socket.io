@@ -26,7 +26,7 @@ var (
 	BAD_HANDSHAKE_METHOD         = &types.CodeMessage{Code: 2, Message: `Bad handshake method`}
 	BAD_REQUEST                  = &types.CodeMessage{Code: 3, Message: `Bad request`}
 	FORBIDDEN                    = &types.CodeMessage{Code: 4, Message: `Forbidden`}
-	UNSUPPORTED_PROTOCOL_VERSION = &types.CodeMessage{Code: 4, Message: `Unsupported protocol version`}
+	UNSUPPORTED_PROTOCOL_VERSION = &types.CodeMessage{Code: 5, Message: `Unsupported protocol version`}
 )
 
 type baseServer struct {
@@ -122,21 +122,15 @@ func (bs *baseServer) Construct(opt any) {
 		}
 	}
 
-	if opts != nil {
-		if cookie := opts.Cookie(); cookie != nil {
-			if len(cookie.Name) == 0 {
-				cookie.Name = "io"
-			}
-			if len(cookie.Path) > 0 {
-				cookie.HttpOnly = true
-			}
-			if len(cookie.Path) == 0 {
-				cookie.Path = "/"
-			}
-			if cookie.SameSite == http.SameSiteDefaultMode {
-				cookie.SameSite = http.SameSiteLaxMode
-			}
-			bs.opts.SetCookie(cookie)
+	if cookie := bs.opts.Cookie(); cookie != nil {
+		if len(cookie.Name) == 0 {
+			cookie.Name = "io"
+		}
+		if len(cookie.Path) == 0 {
+			cookie.Path = "/"
+		}
+		if cookie.SameSite == 0 {
+			cookie.SameSite = http.SameSiteLaxMode
 		}
 	}
 
@@ -183,7 +177,8 @@ func (bs *baseServer) Upgrades(transport string) []string {
 // Verifies a request.
 func (bs *baseServer) Verify(ctx *types.HttpContext, upgrade bool) (*types.CodeMessage, map[string]any) {
 	// transport check
-	transport := ctx.Query().Peek("transport")
+	query := ctx.Query()
+	transport := query.Peek("transport")
 	if !bs.transports.Has(transport) || transport == transports.WEBTRANSPORT {
 		serverLog.Debug(`unknown transport "%s"`, transport)
 		return UNKNOWN_TRANSPORT, map[string]any{"transport": transport}
@@ -197,15 +192,15 @@ func (bs *baseServer) Verify(ctx *types.HttpContext, upgrade bool) (*types.CodeM
 	}
 
 	// sid check
-	sid := ctx.Query().Peek("sid")
+	sid := query.Peek("sid")
 	if len(sid) > 0 {
-		// Validate SID format to prevent abuse (e.g. excessively long values)
-		if !utils.IsValidSid(sid) {
-			serverLog.Debug(`invalid sid format "%s"`, sid)
-			return BAD_REQUEST, map[string]any{"name": "INVALID_SID", "sid": sid}
-		}
+		// Registered sessions may use a custom GenerateId format.
 		socket, ok := bs.clients.Load(sid)
 		if !ok {
+			if !utils.IsValidSid(sid) {
+				serverLog.Debug(`invalid sid format "%s"`, sid)
+				return BAD_REQUEST, map[string]any{"name": "INVALID_SID", "sid": sid}
+			}
 			serverLog.Debug(`unknown sid "%s"`, sid)
 			return UNKNOWN_SID, map[string]any{"sid": sid}
 		}
@@ -314,7 +309,7 @@ func (bs *baseServer) Handshake(transportName string, ctx *types.HttpContext) (*
 		return UNSUPPORTED_PROTOCOL_VERSION, nil
 	}
 
-	ctx.IdleTimeout = bs.opts.IdleTimeout()
+	ctx.IdleTimeout.Store(int64(bs.opts.IdleTimeout()))
 	var transport transports.Transport
 	var socket Socket
 	if !withTransportInitialization(ctx, bs.opts.UpgradeTimeout(), func(aborted func() bool) bool {
@@ -354,9 +349,9 @@ func (bs *baseServer) Handshake(transportName string, ctx *types.HttpContext) (*
 
 		_ = transport.On("headers", func(args ...any) {
 			headers, req := slices.TryGetAny[*types.ParameterBag](args, 0), slices.TryGetAny[*types.HttpContext](args, 1)
-			if !ctx.Query().Has("sid") {
+			if req.Query().Peek("sid") == "" {
 				if cookie := bs.opts.Cookie(); cookie != nil {
-					headers.Set("Set-Cookie", cookie.String())
+					headers.Set("Set-Cookie", serializeCookie(cookie, id))
 				}
 				bs.Emit("initial_headers", headers, req)
 			}
@@ -391,73 +386,75 @@ func (bs *baseServer) Handshake(transportName string, ctx *types.HttpContext) (*
 	}) {
 		if socket != nil {
 			socket.Close(true)
+			// OnRequest already handed the response to the transport, which may
+			// still be preparing or writing it after the Socket closes.
+			return BAD_REQUEST, transport
 		}
 		return BAD_REQUEST, nil
 	}
 
+	socket.Init()
+	transport.Init()
 	return nil, transport
 }
 
-// withTransportInitialization owns read permission and the completion callback.
-// Its timer and close listener are released before successful completion runs.
-func withTransportInitialization(ctx *types.HttpContext, timeout time.Duration, initialize func(aborted func() bool) bool) (initialized bool) {
-	defer func() {
-		if ready := ctx.TakeTransportReady(); initialized && ready != nil {
-			ready()
-		}
-	}()
+// serializeCookie keeps the response value separate from shared cookie attributes.
+func serializeCookie(options *http.Cookie, value string) string {
+	cookie := *options
+	cookie.Value = value
+	return cookie.String()
+}
 
+// withTransportInitialization bounds connection setup and claims its completion.
+// Its timer and close listener are released before the caller starts the connection.
+func withTransportInitialization(ctx *types.HttpContext, timeout time.Duration, initialize func(aborted func() bool) bool) bool {
 	var connection types.EventEmitter
 	var closeConnection func()
-	if conn := ctx.Websocket; conn != nil {
+	if conn := ctx.Websocket.Load(); conn != nil {
 		connection, closeConnection = conn, func() { _ = conn.Close() }
-	} else if conn := ctx.WebTransport; conn != nil {
+	} else if conn := ctx.WebTransport.Load(); conn != nil {
 		connection, closeConnection = conn, func() { _ = conn.CloseWithError(0, "") }
 	} else {
 		return initialize(func() bool { return false })
 	}
 
-	const pending, ready, canceled = 0, 1, 2
-	var state atomic.Uint32
-	permission := make(chan bool, 1)
-	ctx.SetTransportReadPermission(permission)
-	resolve := func(result uint32) bool {
-		if !state.CompareAndSwap(pending, result) {
-			return false
+	if timeout <= 0 {
+		if ctx.ClaimTransportClose() {
+			closeConnection()
 		}
-		if result == ready {
-			permission <- true
-		}
-		// Release waiting readers before invoking any connection close callbacks.
-		close(permission)
-		return true
+		return false
 	}
+
+	var completed atomic.Bool
 	abort := func() {
-		if resolve(canceled) {
+		if !completed.CompareAndSwap(false, true) {
+			return
+		}
+		if ctx.ClaimTransportClose() {
 			closeConnection()
 		}
 	}
 	defer abort()
-	onClose := func(...any) { resolve(canceled) }
-	_ = connection.Once("close", onClose)
+	onClose := func(...any) {
+		ctx.ClaimTransportClose()
+		abort()
+	}
+	_ = connection.On("close", onClose)
 	defer connection.RemoveListener("close", onClose)
 
-	if timeout <= 0 {
-		return false
-	}
 	deadline := time.Now().Add(timeout)
 	timer := time.AfterFunc(timeout, abort)
 	defer timer.Stop()
 
-	aborted := func() bool { return state.Load() == canceled }
-	if aborted() || !initialize(aborted) {
+	// During initialize, only abort can complete this scope; success is claimed below.
+	if completed.Load() || !initialize(completed.Load) {
 		return false
 	}
 	// The budget may have elapsed before the timer callback gets to run.
 	if !time.Now().Before(deadline) {
 		return false
 	}
-	return resolve(ready)
+	return completed.CompareAndSwap(false, true)
 }
 
 // abstract

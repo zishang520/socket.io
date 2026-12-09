@@ -97,8 +97,8 @@ func TestWebsocketTransportClosesConnectionOnPeerClose(t *testing.T) {
 	// server does after a successful upgrade.
 	wsc := &types.WebSocketConn{EventEmitter: types.NewEventEmitter(), Conn: serverWS}
 	ctx := types.NewHttpContext(&hijackResponseWriter{conn: server}, req)
-	ctx.Websocket = wsc
-	NewWebSocket(ctx)
+	ctx.Websocket.Store(wsc)
+	NewWebSocket(ctx).Init()
 
 	// The peer closes the websocket connection.
 	if err := clientWS.WriteMessage(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseNormalClosure, "")); err != nil {

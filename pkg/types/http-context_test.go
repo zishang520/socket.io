@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -69,12 +69,12 @@ func TestHttpContext(t *testing.T) {
 
 		cookies := []string{"a=1", "b=2"}
 		rec.Header().Set("X-Keep", "original")
-		ctx.ResponseHeaders().Replace(map[string][]string{
-			"Set-Cookie": {cookies[0]},
-			"x-multi":    {"first", "second"},
-			"X-Keep":     nil,
-		})
-		ctx.ResponseHeaders().Add("Set-Cookie", cookies[1])
+		headers := ctx.ResponseHeaders()
+		for _, cookie := range cookies {
+			headers.Add("Set-Cookie", cookie)
+		}
+		headers.Add("x-multi", "first")
+		headers.Add("X-Multi", "second")
 
 		if _, err := ctx.Write([]byte("ok")); err != nil {
 			t.Fatalf("write failed unexpectedly: %v", err)
@@ -88,7 +88,7 @@ func TestHttpContext(t *testing.T) {
 			t.Errorf("expected canonicalized headers in order, got %v", got)
 		}
 		if got := rec.Header().Get("X-Keep"); got != "original" {
-			t.Errorf("empty staged header replaced an existing value: %q", got)
+			t.Errorf("response headers lost an existing value: %q", got)
 		}
 	})
 
@@ -108,13 +108,8 @@ func TestHttpContext(t *testing.T) {
 	})
 
 	t.Run("RequestHelpers", func(t *testing.T) {
-		u := &url.URL{Path: "/foo/bar"}
-		req := &http.Request{
-			Method: http.MethodPost,
-			Host:   "example.com",
-			URL:    u,
-			Header: http.Header{"User-Agent": []string{"GoTest"}},
-		}
+		req := httptest.NewRequest(http.MethodPost, "/foo/bar", nil)
+		req.Header.Set("User-Agent", "GoTest")
 		ctx := NewHttpContext(httptest.NewRecorder(), req)
 		t.Cleanup(ctx.Flush)
 
@@ -124,7 +119,6 @@ func TestHttpContext(t *testing.T) {
 			expected any
 		}{
 			{"Method", ctx.Method(), http.MethodPost},
-			{"Path", ctx.Path(), "foo/bar"},
 			{"UserAgent", ctx.UserAgent(), "GoTest"},
 			{"IsSecure", ctx.Secure(), false},
 		}
@@ -136,14 +130,6 @@ func TestHttpContext(t *testing.T) {
 				}
 			})
 		}
-
-		t.Run("Host", func(t *testing.T) {
-			host := ctx.Host()
-			expectedHost := "example.com"
-			if host != expectedHost {
-				t.Errorf("expected host %q, got %q", expectedHost, host)
-			}
-		})
 	})
 
 	t.Run("ConcurrentWriteSafety", func(t *testing.T) {
@@ -157,14 +143,17 @@ func TestHttpContext(t *testing.T) {
 			goroutineCount       = 20
 			successCount         int32
 			expectedFailureCount int32
+			winningStatus        atomic.Int32
 		)
 
 		wg.Add(goroutineCount)
-		for range goroutineCount {
+		for i := range goroutineCount {
 			go func() {
 				defer wg.Done()
-				_, err := ctx.Write([]byte("x"))
+				status := http.StatusBadRequest + i
+				_, err := ctx.WriteResponse(status, []byte(strconv.Itoa(status)))
 				if err == nil {
+					winningStatus.Store(int32(status))
 					atomic.AddInt32(&successCount, 1)
 				} else if errors.Is(err, ErrResponseAlreadyWritten) {
 					atomic.AddInt32(&expectedFailureCount, 1)
@@ -181,7 +170,10 @@ func TestHttpContext(t *testing.T) {
 		if expectedFailureCount != int32(goroutineCount-1) {
 			t.Errorf("expected %d repeated-write errors, but got %d", goroutineCount-1, expectedFailureCount)
 		}
-		expectedBody := "x"
+		if rec.Code != int(winningStatus.Load()) {
+			t.Errorf("response status = %d, want winning status %d", rec.Code, winningStatus.Load())
+		}
+		expectedBody := strconv.Itoa(int(winningStatus.Load()))
 		if body := rec.Body.String(); body != expectedBody {
 			t.Errorf("expected final body to be %q, but got %q", expectedBody, body)
 		}
@@ -220,14 +212,20 @@ func TestHttpContext(t *testing.T) {
 		ctx := NewHttpContext(rec, req)
 		t.Cleanup(ctx.Flush)
 
-		if err := ctx.SetStatusCode(99); !errors.Is(err, ErrInvalidStatusCode) {
+		if _, err := ctx.WriteResponse(99, []byte("invalid")); !errors.Is(err, ErrInvalidStatusCode) {
 			t.Errorf("expected ErrInvalidStatusCode for 99, got %v", err)
 		}
-		if err := ctx.SetStatusCode(600); !errors.Is(err, ErrInvalidStatusCode) {
+		if _, err := ctx.WriteResponse(600, []byte("invalid")); !errors.Is(err, ErrInvalidStatusCode) {
 			t.Errorf("expected ErrInvalidStatusCode for 600, got %v", err)
 		}
-		if err := ctx.SetStatusCode(200); err != nil {
-			t.Errorf("expected nil for 200, got %v", err)
+		if ctx.IsDone() || rec.Body.Len() != 0 {
+			t.Fatal("invalid status committed or wrote the response")
+		}
+		if _, err := ctx.WriteResponse(http.StatusCreated, []byte("created")); err != nil {
+			t.Fatalf("valid response after invalid status failed: %v", err)
+		}
+		if rec.Code != http.StatusCreated || rec.Body.String() != "created" {
+			t.Errorf("response = (%d, %q), want (201, created)", rec.Code, rec.Body.String())
 		}
 	})
 }

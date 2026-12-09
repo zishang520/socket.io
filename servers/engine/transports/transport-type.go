@@ -73,6 +73,9 @@ type (
 
 		// [Transport.Construct] should be called after calling [Transport.Prototype]
 		Construct(*types.HttpContext)
+		// Init initializes the transport after construction and listener registration.
+		// It is nonblocking and must not start more than one reader.
+		Init()
 		// Private
 		//
 		// Flags the transport as discarded.

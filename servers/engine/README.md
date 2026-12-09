@@ -13,8 +13,6 @@ Engine.IO is a transport-based cross-browser/cross-device bi-directional communi
 - Automatic transport upgrade
 - Stateful connections with heartbeat mechanism
 - Binary data support
-- Multiplexing support
-- Auto-reconnection support
 - Cross-browser compatibility
 - Engine.IO protocol v3 and v4 support
 
@@ -37,15 +35,16 @@ import (
 
 func main() {
     // Configure server options
-    serverOptions := &config.ServerOptions{}
+    serverOptions := &config.Options{}
+    serverOptions.SetPath("/engine.io/")
     serverOptions.SetAllowEIO3(true)
     serverOptions.SetCors(&types.Cors{
         Origin:      "*",
         Credentials: true,
     })
 
-    // Create and start server
-    server := engine.Listen(":4444", serverOptions, nil)
+    // Create the server before starting the HTTP listener
+    server := engine.NewServer(serverOptions)
 
     // Handle connections
     server.On("connection", func(sockets ...any) {
@@ -54,6 +53,11 @@ func main() {
             // Handle messages
         })
     })
+
+    // Attach and start serving only after the listeners are registered
+    httpServer := types.NewWebServer(nil)
+    server.Attach(httpServer, serverOptions)
+    httpServer.Listen(":4444", nil)
 
     // Keep the server running
     select {}
@@ -83,11 +87,38 @@ opts.SetMaxHttpBufferSize(1e6)
 // ...
 ```
 
+Go also applies a separate `IdleTimeout` to WebSocket and WebTransport I/O,
+defaulting to 120 seconds. When configuring longer heartbeat intervals, increase
+this timeout or call `SetIdleTimeout(0)` to disable it; Node.js Engine.IO has no
+corresponding option.
+
+For attachment, `ComputePath(nil)` preserves `/engine.io`, while unset attach
+options produce `/engine.io/`. An explicit empty path produces `/` with the
+default trailing slash setting. Set the path and `AddTrailingSlash` explicitly
+when sharing route configuration with a Node.js server.
+
+### Handshake and middleware behavior
+
+- Middleware registered with `Use` runs for polling, WebSocket, and WebTransport. WebTransport also applies `AllowRequest`, Engine.IO CORS, and the supplied WebTransport server's origin policy before accepting a session.
+- `SetInitialPacket(reader)` stores the reader without reading or closing it. In-memory buffers and standard readers use an independent cursor when sent, preserving their remaining content across connections; keep these configured readers unchanged while serving. Other stream readers are consumed and closed by the encoder during sending; use an in-memory source for a reusable initial payload. `strings.Reader` and `types.StringBuffer` retain text framing; other readers retain binary framing.
+- `SetCookie` configures the initial polling response's cookie attributes. Server construction fills defaults in the supplied cookie: empty name/path become `io` and `/`, and unspecified SameSite becomes Lax. Configure it before serving, and serialize server construction when sharing this pointer. Like Node.js Engine.IO, each response uses the connection's SID as its value; the configured `Value` is ignored and remains unchanged. Explicit attributes, including `HttpOnly` and `SameSiteDefaultMode`, are preserved. Configure custom WebSocket response cookies through `initial_headers`.
+- Set `http.Cookie.HttpOnly` explicitly to `true` to match Node.js Engine.IO's cookie default; Go preserves the supplied boolean value.
+- WebSocket `initial_headers` (new sessions) and `headers` events run before the HTTP 101 response, so header changes reach the client.
+- Without an explicit `Cors.Origin`, WebSocket uses Gorilla's same-origin policy. Configure the allowed origin for cross-origin browser connections; the default Node.js WebSocket server accepts these requests without this check.
+- An unsupported Engine.IO protocol version reports error code `5`; code `4` identifies a forbidden request.
+- A custom `GenerateId` may use its own non-empty SID format. Once registered, the SID is accepted for subsequent polling requests and transport upgrades.
+
 ## Transport Implementations
 
 - **Polling**: XHR/JSONP transport
 - **WebSocket**: Standard WebSocket transport
 - **WebTransport**: Experimental WebTransport support (Engine.IO v4)
+
+Polling compression follows the client's `Accept-Encoding` preferences, including
+`q=0` exclusions. HTTP `deflate` responses use the standard zlib format. The Go
+HTTP client accepts both this format and raw DEFLATE responses from older Go
+servers. Update older Go clients that explicitly request only `deflate` when
+updating the server; gzip, Brotli, and Zstandard formats are unchanged.
 
 WebTransport uses Engine.IO v4 for direct connections and upgrades, and is only
 advertised for EIO4 sessions. An attempted WebTransport upgrade from an EIO3 session
@@ -156,10 +187,15 @@ the synchronous `connection` listeners return. Register your `data`, `message`,
 incoming packet. During transport upgrades, reading starts after the probe
 listeners have been installed.
 
-For a new stream session, server heartbeat timers start after read permission is
-granted, so a delayed initialization callback does not consume the PONG deadline
-while inbound heartbeat packets cannot yet be processed. Polling and standalone
-socket construction retain their existing heartbeat startup order.
+For a new managed stream session, the server calls `Socket.Init()` after
+initialization succeeds, then `Transport.Init()` to start reading. A delayed
+initialization callback therefore does not consume the PONG deadline while
+inbound heartbeat packets cannot yet be processed. `Socket.Init()` activates
+heartbeats once; repeated calls, including after an upgrade, have no effect.
+Polling retains its existing automatic heartbeat initialization during construction.
+When constructing a WebSocket or WebTransport Socket directly with `NewSocket`
+or `MakeSocket` followed by `Construct`, register its listeners, call
+`socket.Init()`, then call `transport.Init()` to begin reading.
 
 `UpgradeTimeout` also bounds this stream initialization phase (10 seconds by
 default). If construction or a synchronous connection callback exceeds that
@@ -176,19 +212,24 @@ and callbacks must apply their own cancellation or deadlines to blocking work.
 It does not extend client-side connection or heartbeat deadlines; initialization
 callbacks should remain short.
 
-The server manages this ordering automatically. Applications and builders that
-delegate to the built-in transport constructors do not need a separate startup
-call or readiness option. Standalone constructors retain automatic reading.
+The server manages this ordering automatically for transports returned by its
+factories. Standalone `NewWebSocket` and `NewWebTransport` callers must register
+their listeners and then call `Init()`; construction alone does not start reading.
 
 ### Custom transports
 
 Custom transport builders and `CreateTransport` overrides retain the
-`Make → Prototype → Construct` pattern. Implement the transport's backend,
-`Send`, and `DoClose` as usual; replacing the complete reader does not require a
-new interface method or server option. At the end of a custom stream constructor,
-use `transports.StartReader` instead of starting the reader goroutine directly:
+`Make → Prototype → Construct` pattern. `Construct` prepares the backend, writer,
+and close/error handlers. Implement `Init()` to start a custom reader only after
+listeners are ready; factories and constructors must not call it themselves or
+emit inbound packets. The base and Polling transports have a no-op `Init()`.
 
 ```go
+type customTransport struct {
+    transports.Transport
+    initialized atomic.Bool
+}
+
 func newCustomTransport(ctx *types.HttpContext) transports.Transport {
     t := &customTransport{Transport: transports.MakeTransport()}
     t.Prototype(t)
@@ -199,30 +240,34 @@ func newCustomTransport(ctx *types.HttpContext) transports.Transport {
 func (t *customTransport) Construct(ctx *types.HttpContext) {
     t.Transport.Construct(ctx)
     // Initialize the backend, writer, and close/error handlers here.
-    transports.StartReader(t, ctx.TransportReadPermission(), t.read)
+}
+
+func (t *customTransport) Init() {
+    if !t.initialized.CompareAndSwap(false, true) {
+        return
+    }
+    if state := t.ReadyState(); state == "closing" || state == "closed" {
+        return
+    }
+    go t.read()
 }
 ```
 
-Call `StartReader` once per transport, without an extra `go` statement. It owns
-the permission channel's single read; other code must not consume that result.
-A nil permission starts the reader automatically, preserving standalone use.
-It accepts an `opening` transport: `read` may wait for backend readiness, while
-the transport controls `Writable` and emits `ready` when it can send. The helper
-only delays reader startup and does not implement backend readiness or cleanup.
+Use `sync/atomic` for the flag. `Init()` is idempotent and must not start a new
+reader after closing begins. An `opening` transport may start its reader and wait
+for backend readiness; it still controls `Writable`, emits `ready`, and releases
+that wait on close. An override that delegates to a built-in transport must not
+start a second reader.
 
-Engine.IO supplies this permission for its WebSocket and WebTransport connection
-paths, including custom constructors using those paths. A different underlying
-connection or a custom server entry point must manage its own initialization and
-cancellation; it may pass its own permission channel to `StartReader`. Constructors
-must not emit inbound packets synchronously before connection listeners exist.
-An override that delegates to a built-in constructor already uses the helper and
-must not start a second reader.
+Engine.IO calls `Init()` after connection initialization or upgrade probe
+registration succeeds. Upgrades initialize only the candidate transport;
+the existing Socket heartbeat continues without being restarted.
 
 Polling transports may fully override `DoWrite`. Prepare the response headers and
 body, commit with `ctx.Write` (or `io.Copy` into `ctx`), then invoke the supplied
 completion callback. The next GET can be accepted once the response is committed,
 even if the writer or callback has not returned. Request ownership is managed by
-the base transport; overrides do not need to replace or invoke `ctx.Cleanup`.
+the base transport.
 
 The base transport keeps the HTTP handler alive throughout response preparation
 and writing, until that completion callback is invoked. The callback must be
@@ -236,6 +281,15 @@ the response and pair each successful call with `ctx.EndResponse()` after its la
 access. Preparing a response does not mark it committed. Cancellation or an
 explicit `ctx.Flush()` requests finalization but does not release an active
 response operation; the last operation to finish closes `ctx.Done()`.
+
+Middleware that wraps `http.ResponseWriter` should expose
+`Unwrap() http.ResponseWriter` for Go's `http.ResponseController`. Polling uses
+request deadlines to interrupt an unfinished POST when the transport closes;
+the POST handler owns response completion. Wrappers that hide the underlying
+response's read-deadline support cannot provide the same cancellation behavior.
+
+See [the API migration guide](../../docs/UPGRADE.md#httpcontext-api-migration) for
+the updated response and connection attributes.
 
 ## Events
 

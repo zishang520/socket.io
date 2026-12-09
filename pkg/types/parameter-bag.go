@@ -5,15 +5,15 @@ import (
 	"sync"
 )
 
+// ParameterBag is a synchronized multi-value parameter map. Its zero value is ready for use.
+// NewParameterBag and Replace retain the supplied map; callers must synchronize
+// direct mutations of that map or its value slices with bag operations.
 type ParameterBag struct {
 	mu         sync.RWMutex
 	parameters map[string][]string
 }
 
 func NewParameterBag(parameters map[string][]string) *ParameterBag {
-	if parameters == nil {
-		parameters = make(map[string][]string)
-	}
 	return &ParameterBag{parameters: parameters}
 }
 
@@ -55,6 +55,9 @@ func (p *ParameterBag) With(parameters map[string][]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.parameters == nil && len(parameters) != 0 {
+		p.parameters = make(map[string][]string, len(parameters))
+	}
 	for k, v := range parameters {
 		p.parameters[k] = slices.Clone(v)
 	}
@@ -65,6 +68,9 @@ func (p *ParameterBag) Add(key string, value string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.parameters == nil {
+		p.parameters = make(map[string][]string)
+	}
 	p.parameters[key] = append(p.parameters[key], value)
 }
 
@@ -73,7 +79,7 @@ func (p *ParameterBag) Get(key string, _default ...string) (string, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	if value, ok := p.parameters[key]; ok && len(value) > 0 {
+	if value := p.parameters[key]; len(value) > 0 {
 		return value[len(value)-1], true
 	}
 	if len(_default) > 0 {
@@ -92,7 +98,7 @@ func (p *ParameterBag) GetFirst(key string, _default ...string) (string, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	if value, ok := p.parameters[key]; ok && len(value) > 0 {
+	if value := p.parameters[key]; len(value) > 0 {
 		return value[0], true
 	}
 	if len(_default) > 0 {
@@ -125,6 +131,9 @@ func (p *ParameterBag) Set(key string, value string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.parameters == nil {
+		p.parameters = make(map[string][]string)
+	}
 	p.parameters[key] = []string{value}
 }
 

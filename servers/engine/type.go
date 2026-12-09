@@ -72,6 +72,9 @@ type (
 		// Protected
 		//
 		// Handshakes a new client.
+		// A non-nil transport owns the request even if the error code is non-nil;
+		// the caller must not write another response. It does not guarantee that
+		// a Socket was registered. A non-nil error code still indicates failure.
 		Handshake(string, *types.HttpContext) (*types.CodeMessage, transports.Transport)
 		// Protected
 		CreateTransport(string, *types.HttpContext) (transports.Transport, error)
@@ -94,7 +97,6 @@ type (
 
 		// Methods
 
-		CreateTransport(string, *types.HttpContext) (transports.Transport, error)
 		// Handles an Engine.IO HTTP request.
 		HandleRequest(*types.HttpContext)
 		// Handles an Engine.IO HTTP Upgrade.
@@ -129,6 +131,9 @@ type (
 		// Methods
 
 		Construct(string, BaseServer, transports.Transport, *types.HttpContext, int)
+		// Activates heartbeats once connection initialization is complete.
+		// The server calls this for managed connections. Repeated calls are safe.
+		Init()
 		// Private
 		//
 		// Upgrades socket to the given transport

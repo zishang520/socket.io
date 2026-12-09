@@ -45,13 +45,19 @@ type (
 		// Once adds a one time listener function for the event named eventName.
 		// The next time eventName is triggered, this listener is removed and then invoked.
 		Once(EventName, ...EventListener) error
+		// OnWithCancel registers a listener and returns a function that removes only
+		// this registration. The returned function is safe to call repeatedly and concurrently.
+		// Canceling does not interrupt an Emit snapshot or a running listener.
+		OnWithCancel(EventName, EventListener) Callable
+		// OnceWithCancel registers a one-time listener with the same cancellation guarantees.
+		OnceWithCancel(EventName, EventListener) Callable
 		// RemoveAllListeners removes all listeners, or those of the specified eventName.
 		// Note that it will remove the event itself.
 		// Returns an indicator if event and listeners were found before the remove.
 		RemoveAllListeners(EventName) bool
 		// RemoveListener removes given listener from the event named eventName.
 		// Returns an indicator whether listener was removed
-		// Use Subscribe when cleanup must identify one exact registration.
+		// Use OnWithCancel or OnceWithCancel to remove one exact registration.
 		RemoveListener(EventName, EventListener) bool
 		// Clear removes all events and all listeners, restores Events to an empty value
 		Clear()
@@ -75,44 +81,60 @@ type (
 
 // CopyTo copies the event listeners to an EventEmitter
 func (e Events) CopyTo(emitter EventEmitter) {
-	if len(e) > 0 {
-		// register the events to/with their listeners
-		for evt, listeners := range e {
-			if len(listeners) > 0 {
-				_ = emitter.AddListener(evt, listeners...)
-			}
+	for evt, listeners := range e {
+		if len(listeners) > 0 {
+			_ = emitter.AddListener(evt, listeners...)
 		}
 	}
 }
 
-// New returns a new, empty, EventEmitter
+// NewEventEmitter returns a new, empty, EventEmitter.
 func NewEventEmitter() EventEmitter {
 	return &eventEmitter{}
 }
 
-// Subscribe registers listener and returns a function that removes it.
-// For an emitter returned by NewEventEmitter, cleanup identifies this exact
-// registration and is safe to call repeatedly, even when callbacks share a
-// function body or receiver method. Other EventEmitter implementations use
-// their own On and RemoveListener methods.
+// Subscribe registers listener and returns a function that removes only this registration.
 func Subscribe(emitter EventEmitter, evt EventName, listener EventListener) Callable {
-	if e, ok := emitter.(*eventEmitter); ok {
-		if listener == nil {
-			return func() {}
-		}
-		registration := &listenerRegistration{evt: evt, emitter: e}
-		e.mu.Lock()
-		if e.listeners == nil {
-			e.listeners = make(map[EventName][]eventEntry)
-		}
-		e.listeners[evt] = append(e.listeners[evt], eventEntry{
-			fn: listener, ptr: reflect.ValueOf(listener).Pointer(), registration: registration,
-		})
-		e.mu.Unlock()
-		return registration.remove
+	if emitter == nil {
+		return func() {}
 	}
-	_ = emitter.On(evt, listener)
-	return func() { emitter.RemoveListener(evt, listener) }
+	return emitter.OnWithCancel(evt, listener)
+}
+
+// OnWithCancel registers listener and returns a function that removes only this registration.
+// The returned function is safe to call repeatedly and concurrently. It does not wait for
+// running listeners or prevent listeners already included in an Emit snapshot from running.
+func (e *eventEmitter) OnWithCancel(evt EventName, listener EventListener) Callable {
+	if listener == nil {
+		return func() {}
+	}
+	registration := &listenerRegistration{evt: evt, emitter: e}
+	entry := eventEntry{fn: listener, ptr: reflect.ValueOf(listener).Pointer(), registration: registration}
+	e.mu.Lock()
+	if e.listeners == nil {
+		e.listeners = make(map[EventName][]eventEntry)
+	}
+	e.listeners[evt] = append(e.listeners[evt], entry)
+	e.mu.Unlock()
+	return registration.remove
+}
+
+// OnceWithCancel registers a one-time listener with the same cancellation guarantees as OnWithCancel.
+func (e *eventEmitter) OnceWithCancel(evt EventName, listener EventListener) Callable {
+	if listener == nil {
+		return func() {}
+	}
+	registration := &listenerRegistration{evt: evt, emitter: e}
+	entry := eventEntry{
+		fn: registration.wrapOnce(listener), ptr: reflect.ValueOf(listener).Pointer(), registration: registration,
+	}
+	e.mu.Lock()
+	if e.listeners == nil {
+		e.listeners = make(map[EventName][]eventEntry)
+	}
+	e.listeners[evt] = append(e.listeners[evt], entry)
+	e.mu.Unlock()
+	return registration.remove
 }
 
 func (e *eventEmitter) addListeners(evt EventName, once bool, listeners []EventListener) error {
@@ -129,8 +151,8 @@ func (e *eventEmitter) addListeners(evt EventName, once bool, listeners []EventL
 		}
 		entry := eventEntry{fn: listener, ptr: reflect.ValueOf(listener).Pointer()}
 		if once {
-			entry.registration = &listenerRegistration{evt: evt, emitter: e, fn: listener}
-			entry.fn = entry.registration.executeOnce
+			entry.registration = &listenerRegistration{evt: evt, emitter: e}
+			entry.fn = entry.registration.wrapOnce(listener)
 		}
 		entries = append(entries, entry)
 	}
@@ -213,20 +235,21 @@ type listenerRegistration struct {
 
 	evt     EventName
 	emitter *eventEmitter
-	fn      EventListener
 }
 
 func (l *listenerRegistration) remove() {
 	l.emitter.removeListener(l.evt, func(entry eventEntry) bool { return entry.registration == l })
 }
 
-func (l *listenerRegistration) executeOnce(vals ...any) {
-	if !l.fired.CompareAndSwap(false, true) {
-		return
+func (l *listenerRegistration) wrapOnce(listener EventListener) EventListener {
+	// The event entry owns the listener; retaining cleanup must not retain its data.
+	return func(vals ...any) {
+		if !l.fired.CompareAndSwap(false, true) {
+			return
+		}
+		l.remove()
+		listener(vals...)
 	}
-	// Remove this registration, even if the same function was registered twice.
-	l.remove()
-	l.fn(vals...)
 }
 
 func (e *eventEmitter) Once(evt EventName, listeners ...EventListener) error {
@@ -235,7 +258,7 @@ func (e *eventEmitter) Once(evt EventName, listeners ...EventListener) error {
 
 // RemoveListener removes the specified listener from the listener array for the event named eventName.
 // It compares function entry points, which cannot distinguish closures or method
-// receivers sharing the same code. Subscribe provides exact registration cleanup.
+// receivers sharing the same code. OnWithCancel and OnceWithCancel provide exact cleanup.
 func (e *eventEmitter) RemoveListener(evt EventName, listener EventListener) bool {
 	if listener == nil {
 		return false

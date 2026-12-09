@@ -150,8 +150,7 @@ func TestRequestVerificationResponseStopsDispatch(t *testing.T) {
 				if upgrade != (mode == "upgrade") {
 					t.Error("Verify received the wrong request mode")
 				}
-				_ = ctx.SetStatusCode(http.StatusAccepted)
-				_, _ = ctx.Write([]byte("handled by verification"))
+				_, _ = ctx.WriteResponse(http.StatusAccepted, []byte("handled by verification"))
 				return engine.FORBIDDEN, nil
 			}
 			recorder := runRequestExtension(t, s, mode, context.Background())

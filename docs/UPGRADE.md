@@ -38,7 +38,7 @@ Socket.IO for Go **v3.0.0** is a major release that brings the following key imp
 | **Monorepo Consolidation** | All previously separate repositories (`engine.io-go-parser`, `engine.io`, `socket.io-go-parser`, `socket.io-client-go`, `socket.io-go-redis`) have been merged into a single monorepo with 9 versioned submodules |
 | **Unified Version Management** | All modules share a single version definition in `pkg/version`, ensuring consistency across the entire ecosystem |
 | **Protocol Alignment** | Aligned with the Socket.IO v4+ protocol for improved compatibility with the JavaScript ecosystem |
-| **Thread Safety** | Comprehensive concurrency fixes including atomic socket flags, mutex-protected middleware, copy-on-write patterns, and goroutine leak prevention |
+| **Thread Safety** | Concurrency fixes including atomic socket flag pointer exchange, mutex-protected middleware, copy-on-write patterns, and goroutine leak prevention; Socket modifiers still require external coordination |
 | **Type Safety** | Generic `types.Atomic[T]` replacing `atomic.Value`, `types.Optional[T]` for null safety, strongly typed `Handshake` fields |
 | **New Utility Packages** | `pkg/slices` for safe slice operations, `pkg/queue` for ordered message delivery, `pkg/request` for HTTP client |
 | **Redis Cluster Support** | Sharded broadcast operator, CROSSSLOT error fixes, and dynamic channel subscription management |
@@ -339,19 +339,32 @@ the transport framing, including Linux's move from `unixpacket` to
 <details>
 <summary>Broadcast Timeout Uses Fractional Milliseconds</summary>
 
-`socket.BroadcastFlags.Timeout` is now `*float64` instead of `*int64`.
+`socket.BroadcastFlags.Timeout` is now `*float64` milliseconds instead of
+`*time.Duration`.
 JSON, MessagePack, and BSON preserve fractional milliseconds received from
-Node.js adapters. Update direct field assignments to use a floating-point value:
+Node.js adapters. Convert duration values to milliseconds when assigning the
+field directly; `float64(delay)` alone would retain nanoseconds:
 
 ```go
-flags := &socket.BroadcastFlags{Timeout: new(16.5)}
+delay := 1500 * time.Microsecond
+flags := &socket.BroadcastFlags{Timeout: new(float64(delay) / float64(time.Millisecond))} // 1.5 ms
 ```
 
 The chainable `Timeout(time.Duration)` methods keep their signatures and now
 preserve fractional milliseconds. Timer delays are truncated and bounded when
 the timer is created. A nil timeout remains distinct from an explicit zero.
-`utils.NormalizeTimerMilliseconds` likewise now accepts `float64`; convert
-existing integer variables with `float64(delay)` when calling it directly.
+`utils.NormalizeTimerMilliseconds` also accepts `float64` milliseconds. Convert
+integer millisecond variables with `float64(delay)` and durations as shown above.
+
+</details>
+
+<details>
+<summary>Custom Adapter Server Counts</summary>
+
+`socket.Adapter.ServerCount` now returns `(int64, error)` instead of `int64`.
+Update custom adapter implementations to return both values, using a nil error
+for a successful count. Callers must handle the error before using the count;
+a backend failure does not mean that the cluster contains zero servers.
 
 </details>
 
@@ -395,51 +408,112 @@ userAgent := headers.Get("User-Agent")
 <details>
 <summary>HttpContext API Refactoring</summary>
 
-Several methods and properties of `*types.HttpContext` have been renamed or refactored from properties to methods.
-
 **Likelihood Of Impact: Medium**
+
+`*types.HttpContext` now commits the status code and body together. Replace
+`SetStatusCode` followed by `Write` with one `WriteResponse` call:
 
 ```go
 // Before
-func example(ctx *types.HttpContext) {
-    headers := ctx.ResponseHeaders
-    host := ctx.GetHost()
-    method := ctx.GetMethod()
-    values := ctx.Gets("foo")
-    value := ctx.Get("bar")
-    path := ctx.GetPathInfo()
+func reject(ctx *types.HttpContext) error {
+    if err := ctx.SetStatusCode(http.StatusBadRequest); err != nil {
+        return err
+    }
+    _, err := ctx.Write([]byte("invalid request"))
+    return err
 }
 
 // After
-func example(ctx *types.HttpContext) {
-    headers := ctx.ResponseHeaders()
-    host := ctx.Host()
-    method := ctx.Method()
-    values, _ := ctx.Query().Gets("foo")
-    value, _ := ctx.Query().Get("bar")
-    path := ctx.PathInfo()
+func reject(ctx *types.HttpContext) error {
+    _, err := ctx.WriteResponse(http.StatusBadRequest, []byte("invalid request"))
+    return err
 }
 ```
 
-**Changes summary:**
+`SetStatusCode` and `GetStatusCode` have been removed. `Write(data)` still
+implements `io.Writer` and always uses status 200. `WriteResponse` rejects
+status codes outside 100-599 without claiming the response. Both writing
+methods share the same one-response limit.
 
-- `ResponseHeaders` → `ResponseHeaders()` (property to method)
-- `GetHost()` → `Host()`
-- `GetMethod()` → `Method()`
-- `Gets(key)` → `Query().Gets(key)`
-- `Get(key)` → `Query().Get(key)`
-- `GetPathInfo()` → `PathInfo()`
+The replaceable `HttpContext.EventEmitter` field has been removed. Event methods
+such as `On`, `Once`, `OnWithCancel`, `OnceWithCancel`, and `Emit` remain available
+directly on the context; use `ctx` where a `types.EventEmitter` is required.
+Create contexts with `types.NewHttpContext`. Register `close` listeners before
+completing the response: existing listeners run asynchronously after `Done()`
+closes, and completion is not replayed for listeners registered afterward.
 
-**New/Updated methods:**
+`Host`, `Path`, and `PathInfo` have also been removed. Use `Request()` for
+request metadata and apply any required normalization explicitly; see the
+[HttpContext API Migration](#httpcontext-api-migration) table below.
+
+`Headers()` and `Query()` retain synchronized `ParameterBag` instances created
+on first use. Other request metadata helpers read the current request;
+there is no generic lazy-value cache. `ResponseHeaders()` returns the
+`http.Header` captured during construction. Finish header mutations before
+submitting a response and serialize concurrent access when modifying a map.
+
+`types.MiddlewareWrapper` now applies CORS defaults to a request-local shallow
+copy without modifying the supplied configuration. Sequential configuration
+changes before later requests remain visible. Keep shared configuration and
+its slices read-only while requests run, and synchronize mutable state used by
+an `Origin` callback. For WebSocket upgrades, a configured `Cors` with a nil
+`Origin` retains the wildcard default; an absent `Cors` still uses Gorilla's
+same-origin check.
+
+The upgrade properties `Websocket` and `WebTransport` now use atomic pointers;
+`IdleTimeout` uses `atomic.Int64` and stores nanoseconds. Use `Load` and `Store`
+so HTTP close listeners can observe connection setup safely. Before publication,
+reads return nil connections and a zero timeout. For an existing connection
+`conn` and `time.Duration` value `timeout`:
+
+```go
+ctx.Websocket.Store(conn)
+conn = ctx.Websocket.Load()
+ctx.IdleTimeout.Store(int64(timeout))
+timeout = time.Duration(ctx.IdleTimeout.Load())
+```
+
+Use the same `Store`/`Load` pattern for `WebTransport`. Publish these values
+once during setup, before constructing the transport.
+
+`ReadPermission`, `TransportReady`, and `transports.StartReader` have been removed.
+Server transports now provide an `Init()` lifecycle hook. They separate
+construction from reading: `Construct` and `NewWebSocket`/`NewWebTransport`
+prepare the transport without reading packets. Register listeners
+before calling its idempotent `Init()` method. Engine.IO calls `Init()` after
+connection initialization or upgrade probe registration succeeds, so normal
+server users do not need to start transports manually.
+
+For a standalone transport:
+
+```go
+transport := transports.NewWebSocket(ctx)
+// Register packet, error, and close listeners here.
+transport.Init()
+```
+
+Custom `TransportCtor.New` implementations must construct without reading and
+implement `Init()` for their reader; factories must not call it themselves.
+An opening transport may start and wait for its backend to become ready. Closing
+or closed transports must not start a new reader. `Socket.Init()` activates
+heartbeats independently of `Transport.Init()` and is safe to repeat; there is no
+`Socket.Start()` alias. For a standalone WebSocket or WebTransport Socket,
+`NewSocket` or `MakeSocket` + `Construct` prepares the session and sends OPEN.
+Register listeners, call `socket.Init()` for heartbeats, then `transport.Init()`
+for reading. Managed handshakes perform these calls after initialization succeeds;
+polling retains its automatic heartbeat initialization during construction.
+An upgrade initializes only its candidate reader and does not restart the Socket
+heartbeat.
 
 | Method | Description |
 |--------|-------------|
-| `Path()` | Returns cleaned path (without leading/trailing slashes) |
-| `UserAgent()` | Returns User-Agent header value |
-| `Secure()` | Returns `true` if TLS connection |
-| `SetStatusCode(code)` | Now returns `error` for validation |
-| `IsDone()` | Check if response has been written |
-| `Done()` | Returns `<-chan struct{}` instead of `<-chan Void` |
+| `WriteResponse(status, data)` | Commits the status code and body together |
+| `Write(data)` | Commits one response with status 200; implements `io.Writer` |
+| `Method()` | Returns the current request method in uppercase |
+| `UserAgent()` | Returns the first User-Agent value through the synchronized request headers |
+| `Secure()` | Returns `true` if the request uses TLS |
+| `IsDone()` | Reports whether the response has been claimed or finalization requested |
+| `Done()` | Closes after all active response work finishes, before close listeners run |
 
 </details>
 
@@ -1169,12 +1243,28 @@ upgrades := transport.Upgrades() // []string
 
 | Before | After |
 |--------|-------|
-| `ctx.ResponseHeaders` | `ctx.ResponseHeaders()` |
-| `ctx.GetHost()` | `ctx.Host()` |
+| `ctx.ResponseHeaders` | `ctx.ResponseHeaders()` returns `http.Header` |
+| `ctx.SetStatusCode(status)` followed by `ctx.Write(body)` | `ctx.WriteResponse(status, body)` |
+| `ctx.GetStatusCode()` | Keep the chosen status at the call site; there is no pending status-code field |
+| `ctx.Write(body)` | Still supported; always submits status 200 |
+| `ctx.EventEmitter` | Use event methods on `ctx`, or pass `ctx` as `types.EventEmitter`; replacing the emitter is no longer supported |
+| `ctx.Websocket = conn` / `ctx.Websocket` | `ctx.Websocket.Store(conn)` / `ctx.Websocket.Load()` |
+| `ctx.WebTransport = conn` / `ctx.WebTransport` | `ctx.WebTransport.Store(conn)` / `ctx.WebTransport.Load()` |
+| `ctx.IdleTimeout = timeout` | `ctx.IdleTimeout.Store(int64(timeout))` |
+| `ctx.IdleTimeout` | `time.Duration(ctx.IdleTimeout.Load())` |
+| `ctx.GetHost()` or `ctx.Host()` | Read `ctx.Request().Host`, with explicit normalization if needed |
 | `ctx.GetMethod()` | `ctx.Method()` |
 | `ctx.Gets("key")` | `ctx.Query().Gets("key")` |
 | `ctx.Get("key")` | `ctx.Query().Get("key")` |
-| `ctx.GetPathInfo()` | `ctx.PathInfo()` |
+| `ctx.GetPathInfo()` or `ctx.PathInfo()` | `ctx.Request().URL.Path` |
+| `ctx.Path()` | Read `ctx.Request().URL.Path`, with explicit normalization if needed |
+
+The raw request fields do not reproduce all removed helper behavior.
+`Host()` trimmed surrounding whitespace and removed a port only when
+`net.SplitHostPort` succeeded. `Path()` trimmed leading and trailing `/`
+characters and returned `/` for an empty result; `PathInfo()` returned the
+unmodified URL path. Apply those operations explicitly where that behavior
+is required. Callers must synchronize direct mutations to `Request()`.
 
 ### Utility Functions Migration
 
@@ -1354,7 +1444,7 @@ This is the **first stable release** of Socket.IO for Go v3. It includes all cha
 - **Unified versioning**: Single version source at `pkg/version/version.go` shared by all modules
 - **Go 1.26.0 minimum**: Takes advantage of the latest Go features
 - **Protocol alignment**: Compatible with Socket.IO v4+ JavaScript clients
-- **Thread safety overhaul**: Atomic socket flags (copy-on-write), mutex-protected middleware, `sync.OnceValue` for lazy initialization, goroutine leak prevention via `runtime.SetFinalizer`
+- **Thread safety overhaul**: Atomic socket flag pointer exchange (modifiers still require external coordination), mutex-protected middleware, synchronized lazy request bags, goroutine leak prevention via `runtime.SetFinalizer`
 - **Type safety improvements**: Generic `types.Atomic[T]`, `types.Optional[T]` for null safety, strongly typed `Handshake` fields (`IncomingHttpHeaders`, `ParsedUrlQuery`)
 - **New packages**: `pkg/slices` (safe slice operations), `pkg/queue` (sequential task queue for message ordering), `pkg/request` (HTTP client)
 - **Redis Cluster support**: Sharded broadcast operator, CROSSSLOT error fixes, dynamic channel subscriptions, pagination for session restoration
@@ -1549,25 +1639,23 @@ go server.Use(middleware2) // Safe
 </details>
 
 <details>
-<summary>Socket Flags: Concurrent Mutation Safety</summary>
+<summary>Socket Flags: Concurrency Boundary</summary>
 
 **Likelihood Of Impact: Very Low**
 
-Socket flag mutations (Compress, Volatile, Timeout) now use `atomic.Pointer` with copy-on-write to prevent race conditions.
+The pending flag pointer is exchanged atomically when an event is emitted.
+`Compress`, `Volatile`, and `Timeout` mutate the pointed-to flags directly;
+these modifiers are not safe to call concurrently with other modifiers or an
+emit on the same Socket. Keep each modifier-and-emit sequence under one caller's
+control, or synchronize all such operations externally.
 
 ```go
-// Before - Racing flag mutations could cause data races
-go socket.Compress(true)
-go socket.Volatile()
-// Data race condition possible
-
-// After - All flag mutations are thread-safe
-go socket.Compress(true)
-go socket.Volatile()
-// Safe concurrent mutations
+// Apply modifiers and emit from the same serialized application flow.
+socket.Compress(true).Volatile().Emit("update", payload)
 ```
 
-**Impact:** This is a thread safety fix. No code changes required.
+**Impact:** Applications sharing a Socket across goroutines must coordinate
+modifier-and-emit sequences; the atomic pointer does not provide that coordination.
 </details>
 
 <details>
@@ -1786,49 +1874,20 @@ The new `pkg/slices` package provides additional utility functions:
 
 **Likelihood Of Impact: Medium**
 
-Several methods and properties of `*types.HttpContext` have been renamed or refactored from properties to methods. All lazy-loaded methods now use `sync.OnceValue` for thread safety.
+The accessor changes introduced in this release have since been simplified.
+For the current API, use `WriteResponse(status, data)` to submit a status code
+and body together; `Write(data)` remains the `io.Writer` entry point with
+status 200. `SetStatusCode`, `GetStatusCode`, `Host`, `Path`, and `PathInfo`
+are no longer available.
 
-```go
-// Before
-func example(ctx *types.HttpContext) {
-    headers := ctx.ResponseHeaders
-    host := ctx.GetHost()
-    method := ctx.GetMethod()
-    values := ctx.Gets("foo")
-    value := ctx.Get("bar")
-    path := ctx.GetPathInfo()
-}
+Upgrade connection properties now require atomic `Load`/`Store`; the timeout
+property stores nanoseconds and is converted to `time.Duration` when read.
 
-// After
-func example(ctx *types.HttpContext) {
-    headers := ctx.ResponseHeaders()
-    host := ctx.Host()
-    method := ctx.Method()
-    values, _ := ctx.Query().Gets("foo")
-    value, _ := ctx.Query().Get("bar")
-    path := ctx.PathInfo()
-}
-```
-
-**Changes summary:**
-
-- `ResponseHeaders` → `ResponseHeaders()` (property to method)
-- `GetHost()` → `Host()`
-- `GetMethod()` → `Method()`
-- `Gets(key)` → `Query().Gets(key)`
-- `Get(key)` → `Query().Get(key)`
-- `GetPathInfo()` → `PathInfo()`
-
-**New/Updated methods:**
-
-| Method | Description |
-|--------|-------------|
-| `Path()` | Returns cleaned path (without leading/trailing slashes) |
-| `UserAgent()` | Returns User-Agent header value |
-| `Secure()` | Returns `true` if TLS connection |
-| `SetStatusCode(code)` | Now returns `error` for validation |
-| `IsDone()` | Check if response has been written |
-| `Done()` | Returns `<-chan struct{}` instead of `<-chan Void` |
+Request `Headers()` and `Query()` use synchronized `ParameterBag` instances
+initialized on first use. Request metadata is not stored in a generic
+`sync.OnceValue` cache. `ResponseHeaders()` returns a captured `http.Header`.
+See [HttpContext API Migration](#httpcontext-api-migration) for replacements
+and the host/path normalization differences.
 </details>
 
 <details>

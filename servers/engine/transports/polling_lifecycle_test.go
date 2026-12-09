@@ -175,9 +175,6 @@ func TestJSONPPollingResponsesReleasePendingRequest(t *testing.T) {
 		drained := make(chan struct{})
 		_ = transport.Once("drain", func(...any) { close(drained) })
 		transport.OnRequest(ctx)
-		if ctx.Cleanup != nil {
-			t.Fatal("JSONP polling installed a context Cleanup callback")
-		}
 		transport.Send([]*packet.Packet{{Type: packet.MESSAGE, Data: types.NewStringBufferString(message)}})
 		select {
 		case <-drained:

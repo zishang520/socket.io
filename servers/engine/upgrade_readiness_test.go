@@ -33,10 +33,12 @@ type upgradeReadinessBuilder struct {
 	resume      chan struct{}
 	earlyPacket chan struct{}
 	released    atomic.Bool
+	transport   *readinessInitTransport
 }
 
 func (b *upgradeReadinessBuilder) New(ctx *types.HttpContext) transports.Transport {
-	transport := b.TransportCtor.New(ctx)
+	transport := &readinessInitTransport{Transport: b.TransportCtor.New(ctx)}
+	b.transport = transport
 	_ = transport.On("packet", func(...any) {
 		if !b.released.Load() {
 			select {
@@ -103,6 +105,9 @@ func TestUpgradeWaitsForProbeListeners(t *testing.T) {
 				readinessWrite(t, conn, `0{"sid":"`+sid+`"}`)
 			}
 			readinessWait(t, builder.constructed, "candidate transport construction")
+			if builder.transport.initCalls.Load() != 0 {
+				t.Fatal("candidate Init ran inside its factory")
+			}
 			readinessWrite(t, conn, "2probe")
 
 			// Without the readiness boundary this is a positive observation of
@@ -120,6 +125,9 @@ func TestUpgradeWaitsForProbeListeners(t *testing.T) {
 			readinessRead(t, conn, "4first")
 			readinessRead(t, conn, "4second")
 			readinessWait(t, upgraded, "transport upgrade")
+			if builder.transport.initCalls.Load() != 1 {
+				t.Fatalf("candidate Init calls=%d, want 1", builder.transport.initCalls.Load())
+			}
 		})
 	}
 }
@@ -195,6 +203,7 @@ type timeoutReadinessBuilder struct {
 	resume          chan struct{}
 	packet          chan struct{}
 	closed          chan struct{}
+	transport       *readinessInitTransport
 }
 
 func (b *timeoutReadinessBuilder) New(ctx *types.HttpContext) transports.Transport {
@@ -211,11 +220,12 @@ func (b *timeoutReadinessBuilder) New(ctx *types.HttpContext) transports.Transpo
 	})
 	_ = transport.Once("close", func(...any) { close(b.closed) })
 	transport.Construct(ctx)
+	b.transport = &readinessInitTransport{Transport: transport}
 	if !b.beforeConstruct {
 		close(b.entered)
 		<-b.resume
 	}
-	return transport
+	return b.transport
 }
 
 func TestWebTransportConnectionInitializationTimeout(t *testing.T) {
@@ -284,6 +294,9 @@ func TestWebTransportUpgradeInitializationTimeoutPreservesPolling(t *testing.T) 
 	release()
 	readinessWait(t, conn.handlerDone, "timed-out upgrade return")
 	readinessWait(t, builder.closed, "timed-out candidate transport cleanup")
+	if builder.transport.initCalls.Load() != 0 {
+		t.Fatal("timed-out WebTransport candidate called Init")
+	}
 	if socket.Upgrading() || socket.Upgraded() || socket.ReadyState() != "open" || socket.Transport().Name() != transports.POLLING {
 		t.Fatalf("failed candidate changed the polling socket: state=%s transport=%s upgrading=%t upgraded=%t",
 			socket.ReadyState(), socket.Transport().Name(), socket.Upgrading(), socket.Upgraded())
@@ -325,6 +338,9 @@ func TestWebTransportLateFactoryDoesNotReadBufferedPacket(t *testing.T) {
 	release()
 	readinessWait(t, conn.handlerDone, "late factory handshake return")
 	readinessWait(t, builder.closed, "late transport cleanup")
+	if builder.transport.initCalls.Load() != 0 {
+		t.Fatal("late WebTransport factory called Init after timeout")
+	}
 	if count := connections.Load(); count != 0 {
 		t.Fatalf("late factory published %d connections after timeout", count)
 	}

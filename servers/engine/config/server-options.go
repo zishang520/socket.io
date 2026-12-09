@@ -94,23 +94,17 @@ type (
 		// whether to allow transport upgrades
 		allowUpgrades types.Optional[bool]
 
-		// parameters of the WebSocket permessage-deflate extension (see ws module api docs). Set to false to disable.
+		// Parameters of the WebSocket permessage-deflate extension. Set to nil to disable.
 		perMessageDeflate types.Optional[*types.PerMessageDeflate]
 
-		// parameters of the http compression for the polling transports (see zlib api docs). Set to false to disable.
+		// Parameters of HTTP compression for polling transports. Set to nil to disable.
 		httpCompression types.Optional[*types.HttpCompression]
-
-		// TODO: Implement pluggable WebSocket engine support.
-		// The default engine will be gorilla/websocket. Future engines to support include
-		// coder/websocket, gobwas/ws, coder/websocket, etc.
-		// Field type: types.Optional[WsEngine]
-		// wsEngine types.Optional[WsEngine]
 
 		// an optional packet which will be concatenated to the handshake packet emitted by Engine.IO.
 		initialPacket types.Optional[io.Reader]
 
-		// configuration of the cookie that contains the client sid to send as part of handshake response headers. This cookie
-		// might be used for sticky-session. Defaults to not sending any cookie.
+		// Cookie attributes for initial handshake responses; the value is the session ID.
+		// Nil disables the cookie.
 		cookie types.Optional[*http.Cookie]
 
 		// the options that will be forwarded to the cors module
@@ -126,6 +120,7 @@ type (
 	}
 )
 
+// DefaultServerOptions returns unset options. Server construction applies defaults.
 func DefaultServerOptions() *ServerOptions {
 	return &ServerOptions{}
 }
@@ -241,10 +236,7 @@ func (s *ServerOptions) MaxHttpBufferSize() int64 {
 	return s.maxHttpBufferSize.Get()
 }
 
-// A function that receives a given handshake or upgrade request as its first parameter,
-// and can decide whether to continue or not. The second argument is a function that needs
-// to be called with the decided information: fn(err, success), where success is a boolean
-// value where false means that the request is rejected, and err is an error code.
+// SetAllowRequest sets the handshake authorization function. Returning an error rejects the request.
 func (s *ServerOptions) SetAllowRequest(allowRequest AllowRequest) {
 	s.allowRequest = types.NewSome(allowRequest)
 }
@@ -262,8 +254,8 @@ func (s *ServerOptions) AllowRequest() AllowRequest {
 // The low-level transports that are enabled. WebTransport is disabled by default and must be manually enabled:
 //
 //	opts := &ServerOptions{}
-//	opts.SetTransports(types.NewSet(engine.Polling, engine.Websocket, engine.WebTransport))
-//	NewServer(opts)
+//	opts.SetTransports(types.NewSet(engine.Polling, engine.WebSocket, engine.WebTransport))
+//	engine.NewServer(opts)
 func (s *ServerOptions) SetTransports(transports *types.Set[transports.TransportCtor]) {
 	s.transports = types.NewSome(transports)
 }
@@ -295,7 +287,7 @@ func (s *ServerOptions) AllowUpgrades() bool {
 	return s.allowUpgrades.Get()
 }
 
-// parameters of the WebSocket permessage-deflate extension (see ws module api docs). Set to false to disable.
+// Parameters of the WebSocket permessage-deflate extension. Set to nil to disable.
 func (s *ServerOptions) SetPerMessageDeflate(perMessageDeflate *types.PerMessageDeflate) {
 	s.perMessageDeflate = types.NewSome(perMessageDeflate)
 }
@@ -310,7 +302,7 @@ func (s *ServerOptions) PerMessageDeflate() *types.PerMessageDeflate {
 	return s.perMessageDeflate.Get()
 }
 
-// parameters of the http compression for the polling transports (see zlib api docs). Set to false to disable.
+// Parameters of HTTP compression for polling transports. Set to nil to disable.
 func (s *ServerOptions) SetHttpCompression(httpCompression *types.HttpCompression) {
 	s.httpCompression = types.NewSome(httpCompression)
 }
@@ -325,7 +317,7 @@ func (s *ServerOptions) HttpCompression() *types.HttpCompression {
 	return s.httpCompression.Get()
 }
 
-// an optional packet which will be concatenated to the handshake packet emitted by Engine.IO.
+// SetInitialPacket sets the optional packet sent after the handshake packet.
 func (s *ServerOptions) SetInitialPacket(initialPacket io.Reader) {
 	s.initialPacket = types.NewSome(initialPacket)
 }
@@ -340,8 +332,14 @@ func (s *ServerOptions) InitialPacket() io.Reader {
 	return s.initialPacket.Get()
 }
 
-// configuration of the cookie that contains the client sid to send as part of handshake response headers. This cookie
-// might be used for sticky-session. Defaults to not sending any cookie.
+// SetCookie configures the cookie in the initial polling response.
+// Server construction fills defaults in the supplied cookie: empty Name/Path
+// become "io" and "/", and unspecified SameSite becomes Lax. Configure it before
+// serving; callers must serialize construction when sharing this pointer.
+// Cookie Value is ignored when sending: each response uses its connection's SID.
+// Serialization leaves the configured cookie unchanged.
+// Explicit attributes are preserved.
+// Nil disables the cookie.
 func (s *ServerOptions) SetCookie(cookie *http.Cookie) {
 	s.cookie = types.NewSome(cookie)
 }

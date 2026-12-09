@@ -2,10 +2,12 @@
 package transports
 
 import (
-	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
+	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,14 +28,12 @@ var pollingLog = log.NewLog("engine:polling")
 var (
 	gzipWriterPool = sync.Pool{
 		New: func() any {
-			w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
-			return w
+			return gzip.NewWriter(io.Discard)
 		},
 	}
-	flateWriterPool = sync.Pool{
+	deflateWriterPool = sync.Pool{
 		New: func() any {
-			w, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-			return w
+			return zlib.NewWriter(io.Discard)
 		},
 	}
 	brotliWriterPool = sync.Pool{
@@ -66,9 +66,16 @@ type polling struct {
 
 	// Keep request ownership and writable/discard transitions together. This
 	// lock is never held while emitting events or writing an HTTP response.
-	reqMu   sync.Mutex
-	req     *types.HttpContext
-	dataCtx atomic.Pointer[types.HttpContext]
+	reqMu sync.Mutex
+	req   *types.HttpContext
+
+	// Serialize POST slot ownership and coordinate read interruption with HTTP
+	// handler lifetime.
+	dataMu        sync.Mutex
+	dataCtx       atomic.Pointer[types.HttpContext]
+	dataReading   bool
+	dataClosed    bool
+	dataAbortDone chan struct{}
 
 	shouldClose atomic.Pointer[types.Callable]
 	writeQueue  *queue.Queue
@@ -115,8 +122,7 @@ func (p *polling) OnRequest(ctx *types.HttpContext) {
 	case http.MethodPost:
 		p.onDataRequest(ctx)
 	default:
-		_ = ctx.SetStatusCode(http.StatusInternalServerError)
-		_, _ = ctx.Write(nil)
+		_, _ = ctx.WriteResponse(http.StatusInternalServerError, nil)
 	}
 }
 
@@ -130,7 +136,7 @@ func (p *polling) onPollRequest(ctx *types.HttpContext) {
 		p.abortPollRequest(ctx)
 	})
 
-	_ = ctx.Once("close", onClose)
+	_ = ctx.On("close", onClose)
 
 	// Subscribe before publishing the request so cancellation cannot be missed.
 	p.reqMu.Lock()
@@ -145,16 +151,15 @@ func (p *polling) onPollRequest(ctx *types.HttpContext) {
 		p.SetWritable(false)
 		p.req = nil
 	}
-	discarded := p.Discarded()
-	if discarded || p.req != nil {
+	unavailable := p.Discarded() || p.writeQueue.IsShuttingDown()
+	if unavailable || p.req != nil {
 		p.reqMu.Unlock()
 		ctx.RemoveListener("close", onClose)
-		if !discarded {
+		if !unavailable {
 			pollingLog.Debug("request overlap")
 			p.OnError("overlap from client", nil)
 		}
-		_ = ctx.SetStatusCode(http.StatusBadRequest)
-		_, _ = ctx.Write(nil)
+		_, _ = ctx.WriteResponse(http.StatusBadRequest, nil)
 		return
 	}
 	p.req = ctx
@@ -167,8 +172,7 @@ func (p *polling) onPollRequest(ctx *types.HttpContext) {
 	if p.Discarded() {
 		p.releasePollRequest(ctx)
 		ctx.RemoveListener("close", onClose)
-		_ = ctx.SetStatusCode(http.StatusBadRequest)
-		_, _ = ctx.Write(nil)
+		_, _ = ctx.WriteResponse(http.StatusBadRequest, nil)
 		return
 	}
 	p.Emit("ready")
@@ -209,62 +213,138 @@ func (p *polling) abortPollRequest(ctx *types.HttpContext) {
 
 // The client sends a request with data.
 func (p *polling) onDataRequest(ctx *types.HttpContext) {
-	if p.dataCtx.Load() != nil {
-		// assert: p.dataRes, '.dataCtx should be (un)set together'
-		p.OnError("data request overlap from client", nil)
-		_ = ctx.SetStatusCode(http.StatusBadRequest)
-		_, _ = ctx.Write(nil)
-		return
-	}
-
-	isBinary := ctx.Headers().Peek("Content-Type") == "application/octet-stream"
-
-	if isBinary && p.Protocol() == 4 {
-		p.OnError("invalid content", nil)
-		_ = ctx.SetStatusCode(http.StatusBadRequest)
-		_, _ = ctx.Write(nil)
-		return
-	}
-
-	p.dataCtx.Store(ctx)
-
-	var cleanup types.Callable
-
 	onClose := func(...any) {
-		if cleanup != nil {
-			cleanup()
+		p.dataMu.Lock()
+		if p.dataCtx.Load() != ctx || p.dataClosed || ctx.ResponseCommitted() {
+			p.dataMu.Unlock()
+			return
+		}
+		p.dataClosed = true
+		reading := p.dataReading
+		if !reading {
+			p.dataCtx.CompareAndSwap(ctx, nil)
+		}
+		p.dataMu.Unlock()
+		if reading {
+			p.abortDataRead(ctx)
 		}
 		p.OnError("data request connection closed prematurely", nil)
 	}
 
-	cleanup = func() {
+	_ = ctx.On("close", onClose)
+
+	p.dataMu.Lock()
+	if ctx.IsDone() || ctx.Context().Err() != nil {
+		p.dataMu.Unlock()
 		ctx.RemoveListener("close", onClose)
-		p.dataCtx.Store(nil)
+		return
 	}
+	if previous := p.dataCtx.Load(); previous != nil && (p.dataReading || !previous.ResponseCommitted()) {
+		p.dataMu.Unlock()
+		ctx.RemoveListener("close", onClose)
+		p.OnError("data request overlap from client", nil)
+		_, _ = ctx.WriteResponse(http.StatusBadRequest, nil)
+		return
+	}
+	p.dataReading, p.dataClosed = true, false
+	p.dataCtx.Store(ctx)
+	p.dataMu.Unlock()
 
-	_ = ctx.Once("close", onClose)
+	var readDone, cleaned bool
+	cleanup := func() bool {
+		if cleaned {
+			return false
+		}
+		cleaned = true
+		ctx.RemoveListener("close", onClose)
+		if !readDone {
+			readDone = true
+			p.finishDataRead(ctx)
+		}
+		return p.dataCtx.CompareAndSwap(ctx, nil)
+	}
+	defer cleanup()
 
-	if ctx.Request().ContentLength > p.MaxHttpBufferSize() {
+	if p.Discarded() || p.writeQueue.IsShuttingDown() {
+		// Also interrupt net/http's eventual drain of this unread body.
+		p.abortDataRead(ctx)
 		cleanup()
-
-		_ = ctx.SetStatusCode(http.StatusRequestEntityTooLarge)
-		_, _ = ctx.Write(nil)
+		rejectDataRequest(ctx)
 		return
 	}
 
-	var packet types.BufferInterface
-	if isBinary {
-		packet = types.NewBytesBuffer(nil)
-	} else {
-		packet = types.NewStringBuffer(nil)
+	isBinary := ctx.Headers().Peek("Content-Type") == "application/octet-stream"
+	if isBinary && p.Protocol() == 4 {
+		cleanup()
+		p.OnError("invalid content", nil)
+		_, _ = ctx.WriteResponse(http.StatusBadRequest, nil)
+		return
 	}
+
+	limit := p.MaxHttpBufferSize()
+	if ctx.Request().ContentLength > limit {
+		cleanup()
+		_, _ = ctx.WriteResponse(http.StatusRequestEntityTooLarge, nil)
+		return
+	}
+
+	var payload types.BufferInterface
+	if isBinary {
+		payload = types.NewBytesBuffer(nil)
+	} else {
+		payload = types.NewStringBuffer(nil)
+	}
+	var readErr error
 	if body := ctx.Request().Body; body != nil {
-		_, _ = packet.ReadFrom(io.LimitReader(body, p.MaxHttpBufferSize()))
+		_, readErr = payload.ReadFrom(http.MaxBytesReader(nil, body, limit))
 		_ = body.Close()
 	}
-	p.Proto().OnData(packet)
 
-	cleanup()
+	readDone = true
+	if p.finishDataRead(ctx) || p.Discarded() || p.writeQueue.IsShuttingDown() {
+		cleanup()
+		rejectDataRequest(ctx)
+		return
+	}
+	if readErr != nil {
+		if !cleanup() {
+			return
+		}
+		status := http.StatusBadRequest
+		if _, exceeded := errors.AsType[*http.MaxBytesError](readErr); exceeded {
+			status = http.StatusRequestEntityTooLarge
+		} else {
+			p.OnError("polling read error", readErr)
+		}
+		_, _ = ctx.WriteResponse(status, nil)
+		return
+	}
+	if ctx.IsDone() || ctx.Context().Err() != nil {
+		onClose()
+		cleanup()
+		rejectDataRequest(ctx)
+		return
+	}
+
+	p.Proto().OnData(payload)
+	if p.dataCtx.Load() != ctx || ctx.ResponseCommitted() {
+		return
+	}
+	if ctx.Context().Err() != nil || !ctx.BeginResponse() {
+		onClose()
+		return
+	}
+
+	var writeErr error
+	defer func() {
+		ctx.EndResponse()
+		if !ctx.ResponseCommitted() && ctx.Context().Err() != nil {
+			onClose()
+		} else if writeErr != nil {
+			cleanup()
+			p.OnError("polling write error", writeErr)
+		}
+	}()
 
 	headers := types.NewParameterBag(map[string][]string{
 		// text/html is required instead of text/plain to avoid an
@@ -273,10 +353,58 @@ func (p *polling) onDataRequest(ctx *types.HttpContext) {
 		"Content-Length": {"2"},
 	})
 
-	// The following process in nodejs is asynchronous.
-	ctx.ResponseHeaders().With(p.headers(ctx, headers).All())
-	_ = ctx.SetStatusCode(http.StatusOK)
-	_, _ = io.WriteString(ctx, "ok")
+	p.applyHeaders(ctx, headers)
+	_, writeErr = io.WriteString(ctx, "ok")
+}
+
+// finishDataRead leaves the reading phase and waits for any active read-deadline
+// operation to finish before returning the ResponseWriter to net/http.
+func (p *polling) finishDataRead(ctx *types.HttpContext) bool {
+	p.dataMu.Lock()
+	if p.dataCtx.Load() != ctx || !p.dataReading {
+		p.dataMu.Unlock()
+		return false
+	}
+	done := p.dataAbortDone
+	p.dataReading, p.dataAbortDone = false, nil
+	p.dataMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	return done != nil
+}
+
+func (p *polling) abortDataRead(ctx *types.HttpContext) {
+	if ctx == nil {
+		return
+	}
+	p.dataMu.Lock()
+	if p.dataCtx.Load() != ctx || !p.dataReading || p.dataAbortDone != nil {
+		p.dataMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	p.dataAbortDone = done
+	p.dataMu.Unlock()
+	defer close(done)
+
+	// Body.Close can wait for a blocked Read. A read deadline interrupts
+	// it while leaving the POST handler in charge of writing the response.
+	_ = http.NewResponseController(ctx.Response()).SetReadDeadline(time.Now())
+}
+
+func rejectDataRequest(ctx *types.HttpContext) {
+	if ctx.ResponseCommitted() {
+		return
+	}
+	if ctx.Request().ProtoMajor == 1 {
+		ctx.ResponseHeaders().Set("Connection", "close")
+	}
+	if _, err := ctx.WriteResponse(http.StatusBadRequest, nil); err != nil && !ctx.ResponseCommitted() {
+		// Cancellation can finalize the context before the active POST
+		// handler writes its rejection. The handler still owns the writer.
+		ctx.Response().WriteHeader(http.StatusBadRequest)
+	}
 }
 
 // Processes the incoming data payload.
@@ -302,9 +430,12 @@ func (p *polling) OnData(data types.BufferInterface) {
 
 // Overrides onClose.
 func (p *polling) OnClose() {
+	// Finish an accepted poll before stopping the queue, and reject any GET
+	// that registers after shutdown. Enqueue does not run callbacks inline.
+	p.reqMu.Lock()
 	if p.Writable() {
 		// close pending poll request
-		p.Send([]*packet.Packet{
+		p.enqueueLocked([]*packet.Packet{
 			{
 				Type: packet.NOOP,
 			},
@@ -314,35 +445,37 @@ func (p *polling) OnClose() {
 	// where DoClose never runs. See the matching override on websocket
 	// for the full rationale.
 	p.writeQueue.TryClose()
+	p.reqMu.Unlock()
+	p.abortDataRead(p.dataCtx.Load())
 	p.Transport.OnClose()
+	// Complete a peer-closed transport without waiting for its grace timer.
+	// Keep the marker until send takes it, so queued payloads still append CLOSE.
+	if closeAction := p.shouldClose.Load(); closeAction != nil {
+		(*closeAction)()
+	}
 }
 
 // Writes a packet payload.
 func (p *polling) Send(packets []*packet.Packet) {
-	p.SetWritable(false)
-	p.writeQueue.Enqueue(func() {
-		if err := p.send(packets); err != nil {
-			p.reqMu.Lock()
-			ctx := p.req
-			p.req = nil
-			p.SetWritable(false)
-			p.reqMu.Unlock()
-			if ctx != nil {
-				_ = ctx.SetStatusCode(http.StatusInternalServerError)
-				_, _ = ctx.Write(nil)
-			}
-			p.OnError("polling encode error", err)
-		}
-	})
+	p.reqMu.Lock()
+	p.enqueueLocked(packets)
+	p.reqMu.Unlock()
 }
-func (p *polling) send(packets []*packet.Packet) error {
-	if shouldClose := p.shouldClose.Load(); shouldClose != nil {
+
+// enqueueLocked claims the pending poll and submits its response before shutdown.
+func (p *polling) enqueueLocked(packets []*packet.Packet) {
+	p.SetWritable(false)
+	p.writeQueue.Enqueue(func() { p.send(packets) })
+}
+
+// send runs exclusively on writeQueue, including encoding error handling.
+func (p *polling) send(packets []*packet.Packet) {
+	if shouldClose := p.shouldClose.Swap(nil); shouldClose != nil {
 		pollingLog.Debug("appending close packet to payload")
 		packets = append(packets, &packet.Packet{
 			Type: packet.CLOSE,
 		})
 		(*shouldClose)()
-		p.shouldClose.Store(nil)
 	}
 
 	compress := false
@@ -352,27 +485,26 @@ func (p *polling) send(packets []*packet.Packet) error {
 			break
 		}
 	}
-	option := &packet.Options{Compress: new(compress)}
-
 	data, err := p.Parser().EncodePayload(packets, p.SupportsBinary())
-	if err != nil {
-		return err
-	}
-	p.write(data, option)
-	return nil
-}
-
-// Writes data as response to poll request.
-func (p *polling) write(data types.BufferInterface, options *packet.Options) {
-	if log.DEBUG.Load() {
-		pollingLog.Debug(`writing %#v`, data)
-	}
 	p.reqMu.Lock()
 	ctx := p.req
+	if err != nil {
+		p.req = nil
+		p.SetWritable(false)
+		p.reqMu.Unlock()
+		if ctx != nil {
+			_, _ = ctx.WriteResponse(http.StatusInternalServerError, nil)
+		}
+		p.OnError("polling encode error", err)
+		return
+	}
 	p.reqMu.Unlock()
 	if ctx == nil {
 		p.OnError("polling write error", nil)
 		return
+	}
+	if log.DEBUG.Load() {
+		pollingLog.Debug(`writing %#v`, data)
 	}
 	if ctx.Context().Err() != nil || !ctx.BeginResponse() {
 		p.abortPollRequest(ctx)
@@ -387,7 +519,7 @@ func (p *polling) write(data types.BufferInterface, options *packet.Options) {
 			ctx.EndResponse()
 		}
 	}()
-	p.Proto().(Polling).DoWrite(ctx, data, options, func(err error) {
+	p.Proto().(Polling).DoWrite(ctx, data, &packet.Options{Compress: new(compress)}, func(err error) {
 		if !completed.CompareAndSwap(false, true) {
 			return
 		}
@@ -423,25 +555,67 @@ func (p *polling) DoWrite(ctx *types.HttpContext, data types.BufferInterface, op
 	if compression != nil &&
 		(options == nil || options.Compress == nil || *options.Compress) &&
 		data.Len() >= compression.Threshold {
-		encoding := utils.Contains(ctx.Headers().Peek("Accept-Encoding"), []string{"gzip", "deflate", "br", "zstd"})
+		accepted, _ := ctx.Headers().Gets("Accept-Encoding")
+		encoding := selectPollingEncoding(accepted)
 		if encoding != "" {
 			var err error
 			data, err = p.compress(data, encoding)
 			if err != nil {
 				defer callback(err)
-				_ = ctx.SetStatusCode(http.StatusInternalServerError)
-				_, _ = ctx.Write(nil)
+				_, _ = ctx.WriteResponse(http.StatusInternalServerError, nil)
 				return
 			}
 			headers.Set("Content-Encoding", encoding)
 		}
 	}
 
-	defer callback(nil)
 	headers.Set("Content-Length", strconv.Itoa(data.Len()))
-	ctx.ResponseHeaders().With(p.headers(ctx, headers).All())
-	_ = ctx.SetStatusCode(http.StatusOK)
-	_, _ = io.Copy(ctx, data)
+	p.applyHeaders(ctx, headers)
+	_, err := data.WriteTo(ctx)
+	callback(err)
+}
+
+// Equal qualities retain the existing server preference. Explicit coding
+// entries, including q=0, take precedence over the wildcard.
+func selectPollingEncoding(headers []string) string {
+	names := [...]string{"gzip", "deflate", "br", "zstd", "*"}
+	quality := [len(names)]float64{-1, -1, -1, -1, -1}
+	wildcard := len(names) - 1
+	for _, header := range headers {
+		for item := range strings.SplitSeq(header, ",") {
+			name, params, _ := strings.Cut(item, ";")
+			i := slices.Index(names[:], strings.ToLower(strings.TrimSpace(name)))
+			if i < 0 {
+				continue
+			}
+			q := 1.0
+			for param := range strings.SplitSeq(params, ";") {
+				key, value, _ := strings.Cut(strings.TrimSpace(param), "=")
+				if !strings.EqualFold(strings.TrimSpace(key), "q") {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || !(parsed >= 0 && parsed <= 1) {
+					q = 0
+				} else {
+					q = parsed
+				}
+				break
+			}
+			quality[i] = max(quality[i], q)
+		}
+	}
+	selected, best := "", 0.0
+	for i, name := range names[:wildcard] {
+		q := quality[i]
+		if q < 0 {
+			q = quality[wildcard]
+		}
+		if q > best {
+			selected, best = name, q
+		}
+	}
+	return selected
 }
 
 // Compresses data.
@@ -453,7 +627,7 @@ func (p *polling) compress(data types.BufferInterface, encoding string) (types.B
 	case "gzip":
 		pool = &gzipWriterPool
 	case "deflate":
-		pool = &flateWriterPool
+		pool = &deflateWriterPool
 	case "br":
 		pool = &brotliWriterPool
 	case "zstd":
@@ -463,7 +637,7 @@ func (p *polling) compress(data types.BufferInterface, encoding string) (types.B
 	}
 	writer := pool.Get().(pollingCompressionWriter)
 	writer.Reset(buf)
-	_, err := io.Copy(writer, data)
+	_, err := data.WriteTo(writer)
 	closeErr := writer.Close()
 	pool.Put(writer)
 	if err != nil {
@@ -478,51 +652,54 @@ func (p *polling) compress(data types.BufferInterface, encoding string) (types.B
 // Closes the transport.
 func (p *polling) DoClose(fn types.Callable) {
 	pollingLog.Debug("closing")
+	p.abortDataRead(p.dataCtx.Load())
 
-	if dataCtx := p.dataCtx.Load(); dataCtx != nil && !dataCtx.IsDone() {
-		pollingLog.Debug("aborting ongoing data request")
-		dataCtx.ResponseHeaders().Set("Connection", "close")
-		_ = dataCtx.SetStatusCode(http.StatusTooManyRequests)
-		_, _ = dataCtx.Write(nil)
-	}
-
+	var closed atomic.Bool
 	onClose := func() {
-		if fn != nil {
-			fn()
+		if !closed.CompareAndSwap(false, true) {
+			return
+		}
+		callback := fn
+		fn = nil
+		if callback != nil {
+			callback()
 		}
 		p.OnClose()
 	}
 
+	// Choose and publish the close action together with GET registration.
+	// Otherwise a newly writable GET can miss the pending close entirely.
+	p.reqMu.Lock()
 	if p.Writable() {
-		pollingLog.Debug("transport writable - closing right away")
-		p.Send([]*packet.Packet{
+		p.enqueueLocked([]*packet.Packet{
 			{
 				Type: packet.CLOSE,
 			},
 		})
-		onClose()
-	} else if p.Discarded() {
-		pollingLog.Debug("transport discarded - closing right away")
-		onClose()
-	} else {
-		pollingLog.Debug("transport not writable - buffering orderly close")
+	} else if !p.Discarded() && !p.writeQueue.IsShuttingDown() {
 		closeTimeoutTimer := utils.SetTimeout(onClose, p.closeTimeout)
-		shouldClose := new(func() {
+		p.shouldClose.Store(new(func() {
 			utils.ClearTimeout(closeTimeoutTimer)
 			onClose()
-		})
-		p.shouldClose.Store(shouldClose)
+		}))
+		p.reqMu.Unlock()
+		return
 	}
+	p.reqMu.Unlock()
+	onClose()
 }
 
-// Returns headers for a response.
-func (p *polling) headers(ctx *types.HttpContext, headers *types.ParameterBag) *types.ParameterBag {
+// Applies response headers after the transport's header hooks have run.
+func (p *polling) applyHeaders(ctx *types.HttpContext, headers *types.ParameterBag) {
 	// prevent XSS warnings on IE
 	// https://github.com/socketio/socket.io/pull/1333
-	if ua := ctx.UserAgent(); (len(ua) > 0) && (strings.Contains(ua, ";MSIE") || strings.Contains(ua, "Trident/")) {
+	if ua := ctx.UserAgent(); strings.Contains(ua, ";MSIE") || strings.Contains(ua, "Trident/") {
 		headers.Set("X-XSS-Protection", "0")
 	}
 	headers.Set("Cache-Control", "no-store")
 	p.Emit("headers", headers, ctx)
-	return headers
+	responseHeaders := ctx.ResponseHeaders()
+	for key, values := range headers.All() {
+		responseHeaders[http.CanonicalHeaderKey(key)] = values
+	}
 }

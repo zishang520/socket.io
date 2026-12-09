@@ -3,9 +3,13 @@ package engine
 import (
 	"fmt"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/zishang520/socket.io/parsers/engine/v3/packet"
+	"github.com/zishang520/socket.io/servers/engine/v3/config"
 	"github.com/zishang520/socket.io/servers/engine/v3/transports"
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
@@ -16,7 +20,6 @@ func TestSocketForceCloseAfterTransportClosed(t *testing.T) {
 			t.Run(fmt.Sprintf("EIO%d_%s", protocol, state), func(t *testing.T) {
 				ctx := types.NewHttpContext(httptest.NewRecorder(), httptest.NewRequest("GET", fmt.Sprintf("/?EIO=%d", protocol), nil))
 				t.Cleanup(ctx.Flush)
-				ctx.SetTransportReadPermission(make(chan bool))
 				server := NewServer(nil)
 				t.Cleanup(func() { server.Close() })
 
@@ -25,10 +28,6 @@ func TestSocketForceCloseAfterTransportClosed(t *testing.T) {
 				transport := transports.NewTransport(ctx)
 				transport.OnClose()
 				conn := NewSocket("late-initialization", server, transport, ctx, protocol)
-				ready := ctx.TakeTransportReady()
-				if ready == nil {
-					t.Fatal("stream initialization did not register heartbeat startup")
-				}
 				conn.SetReadyState(state)
 				t.Cleanup(func() { conn.Close(true) })
 
@@ -59,15 +58,57 @@ func TestSocketForceCloseAfterTransportClosed(t *testing.T) {
 				// A late completion must not reactivate a canceled Socket. The
 				// concrete value is inspected only to detect retained timer state;
 				// all lifecycle actions above use the public Socket interface.
-				ready()
 				implementation := conn.(*socket)
+				conn.Init()
 				if implementation.pingIntervalTimer.Load() != nil || implementation.pingTimeoutTimer.Load() != nil {
 					t.Fatal("canceled initialization installed a heartbeat timer")
 				}
-				if got := implementation.writeBuffer.Len(); got != 0 {
+				if got := len(implementation.writeBuffer); got != 0 {
 					t.Fatalf("closed Socket retained %d buffered packets", got)
 				}
 			})
 		}
+	}
+}
+
+func TestSocketInitRacesClose(t *testing.T) {
+	for _, protocol := range []int{3, 4} {
+		t.Run(fmt.Sprintf("EIO%d", protocol), func(t *testing.T) {
+			opts := config.DefaultServerOptions()
+			opts.SetAllowEIO3(protocol == 3)
+			opts.SetPingInterval(20 * time.Millisecond)
+			opts.SetPingTimeout(20 * time.Millisecond)
+			server := NewServer(opts)
+			t.Cleanup(func() { server.Close() })
+			ctx, transport, _ := standaloneSocketTransport(t, transports.WEBSOCKET, protocol)
+			conn := NewSocket("init-close", server, transport, ctx, protocol)
+			t.Cleanup(func() { conn.Close(true) })
+			var closes, pings atomic.Int32
+			_ = conn.On("close", func(...any) { closes.Add(1) })
+			_ = conn.On("packetCreate", func(args ...any) {
+				if args[0].(*packet.Packet).Type == packet.PING {
+					pings.Add(1)
+				}
+			})
+			start := make(chan struct{})
+			var calls sync.WaitGroup
+			for range 16 {
+				calls.Go(func() { <-start; conn.Init() })
+			}
+			calls.Go(func() { <-start; conn.Close(true) })
+			close(start)
+			calls.Wait()
+			implementation := conn.(*socket)
+			interval, timeout := implementation.pingIntervalTimer.Load(), implementation.pingTimeoutTimer.Load()
+			pingsAtClose := pings.Load()
+			conn.Init()
+			<-time.After(opts.PingInterval() + opts.PingTimeout())
+			if conn.ReadyState() != "closed" || closes.Load() != 1 || pings.Load() != pingsAtClose {
+				t.Fatal("Init reactivated a closing socket")
+			}
+			if implementation.pingIntervalTimer.Load() != interval || implementation.pingTimeoutTimer.Load() != timeout {
+				t.Fatal("Init after close installed another timer")
+			}
+		})
 	}
 }

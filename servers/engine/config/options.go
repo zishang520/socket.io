@@ -12,6 +12,7 @@ type (
 	}
 )
 
+// DefaultOptions returns unset options. Server construction and attachment apply defaults.
 func DefaultOptions() *Options {
 	return &Options{}
 }

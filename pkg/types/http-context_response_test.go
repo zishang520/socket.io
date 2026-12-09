@@ -19,19 +19,15 @@ func TestHttpContextLastResponseRacesFinalization(t *testing.T) {
 		if !ctx.BeginResponse() {
 			t.Fatal("new context refused response preparation")
 		}
-		var cleanups, closes atomic.Int32
-		var cleanupBeforeDone atomic.Bool
-		ctx.Cleanup = func() {
-			cleanups.Add(1)
-			select {
-			case <-ctx.Done():
-			default:
-				cleanupBeforeDone.Store(true)
-			}
-		}
+		var closes atomic.Int32
 		closed := make(chan error, 1)
 		_ = ctx.On("close", func(args ...any) {
 			closes.Add(1)
+			select {
+			case <-ctx.Done():
+			default:
+				t.Errorf("iteration %d: close listener ran before Done", iteration)
+			}
 			err, _ := args[0].(error)
 			select {
 			case closed <- err:
@@ -71,9 +67,8 @@ func TestHttpContextLastResponseRacesFinalization(t *testing.T) {
 			t.Fatalf("iteration %d: finalization did not emit close", iteration)
 		}
 		ctx.Flush()
-		if !ctx.IsDone() || cleanupBeforeDone.Load() || cleanups.Load() != 1 || closes.Load() != 1 {
-			t.Fatalf("iteration %d: done=%v, cleanup before Done=%v, cleanups=%d, closes=%d",
-				iteration, ctx.IsDone(), cleanupBeforeDone.Load(), cleanups.Load(), closes.Load())
+		if !ctx.IsDone() || closes.Load() != 1 {
+			t.Fatalf("iteration %d: done=%v, closes=%d", iteration, ctx.IsDone(), closes.Load())
 		}
 	}
 }
@@ -100,8 +95,8 @@ func TestHttpContextWriterCanReenterFlush(t *testing.T) {
 		default:
 		}
 	}
-	cleanups := 0
-	ctx.Cleanup = func() { cleanups++ }
+	closed := make(chan struct{})
+	_ = ctx.Once("close", func(...any) { close(closed) })
 	var count int
 	var writeErr error
 	written := make(chan struct{})
@@ -117,13 +112,18 @@ func TestHttpContextWriterCanReenterFlush(t *testing.T) {
 	if writeErr != nil || count != len("response") {
 		t.Fatalf("Write returned (%d, %v)", count, writeErr)
 	}
-	if finalizedDuringWrite || cleanups != 1 {
-		t.Fatalf("finalized during Write=%v, cleanups=%d", finalizedDuringWrite, cleanups)
+	if finalizedDuringWrite {
+		t.Fatal("response finalized during Write")
 	}
 	select {
 	case <-ctx.Done():
 	default:
 		t.Fatal("completed Write did not finalize")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("completed Write did not emit close")
 	}
 }
 
@@ -146,8 +146,8 @@ func TestHttpContextWriterPanicFinalizesResponse(t *testing.T) {
 			panicValue := errors.New("response writer panic")
 			writer := &panickingResponseWriter{ResponseWriter: httptest.NewRecorder(), panicValue: panicValue}
 			ctx := NewHttpContext(writer, httptest.NewRequest(http.MethodGet, "/", nil))
-			cleanups := 0
-			ctx.Cleanup = func() { cleanups++ }
+			closed := make(chan struct{})
+			_ = ctx.Once("close", func(...any) { close(closed) })
 			if scoped && !ctx.BeginResponse() {
 				t.Fatal("new context refused response preparation")
 			}
@@ -165,8 +165,10 @@ func TestHttpContextWriterPanicFinalizesResponse(t *testing.T) {
 					t.Error("writer panic finalized an active preparation scope")
 				default:
 				}
-				if cleanups != 0 {
-					t.Errorf("Cleanup ran %d times before EndResponse", cleanups)
+				select {
+				case <-closed:
+					t.Error("response emitted close before EndResponse")
+				default:
 				}
 				ctx.EndResponse()
 			}
@@ -176,8 +178,10 @@ func TestHttpContextWriterPanicFinalizesResponse(t *testing.T) {
 				t.Error("writer panic did not finalize the completed response")
 			}
 			ctx.Flush()
-			if cleanups != 1 {
-				t.Errorf("Cleanup ran %d times, want 1", cleanups)
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Error("writer panic did not emit close")
 			}
 		})
 	}

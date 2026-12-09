@@ -3,12 +3,10 @@ package types
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // Exported sentinel errors returned by HttpContext.
@@ -26,52 +24,50 @@ const (
 )
 
 const (
-	httpResponseCommitted uint32 = 1 << iota
-	httpContextFinalizing
+	httpResponseFinalizing uint32 = iota + 1
+	httpResponseCommitted
 )
 
-// HttpContext wraps an http.Request / http.ResponseWriter pair with lazy request
+// HttpContext wraps an http.Request / http.ResponseWriter pair with request
 // metadata, one-shot writing, and response completion notifications.
 //
 // Instances must be created with NewHttpContext. A single HttpContext is not
 // meant to be written to more than once; subsequent writes return
 // ErrResponseAlreadyWritten.
+// Callers must synchronize direct mutations through Request() or Response().
+// Register close listeners before completing the response; completion is not replayed.
 type HttpContext struct {
 	noCopy noCopy
 
-	EventEmitter
+	*eventEmitter
 
-	IdleTimeout time.Duration
-	// Optional protocol upgrades. Set by the caller when applicable.
-	Websocket    *WebSocketConn
-	WebTransport *WebTransportConn
+	// Publish once during setup, before constructing the transport. HTTP close
+	// listeners may observe these fields concurrently with their publication.
+	// IdleTimeout stores nanoseconds; convert its loaded value to time.Duration.
+	IdleTimeout  atomic.Int64
+	Websocket    atomic.Pointer[WebSocketConn]
+	WebTransport atomic.Pointer[WebTransportConn]
 
-	// Cleanup is invoked exactly once when the context is closed.
-	Cleanup Callable
+	request         *http.Request
+	response        http.ResponseWriter
+	responseHeaders http.Header
+	// Keep the construction-time cancellation scope even if Request is modified.
+	ctx context.Context
 
-	request  *http.Request
-	response http.ResponseWriter
-	ctx      context.Context
-
-	// Guard response lifecycle and transport initialization; never hold across I/O or callbacks.
-	mu         sync.Mutex
-	statusCode atomic.Int32
-	// Track response commitment separately from cancellation and finalization.
-	state         atomic.Uint32
-	responseUsers int
-	closeErr      error
-	done          chan struct{}
-	stopContext   func() bool
-
-	// Keep each accessor's lazy state in the context instead of a heap closure.
-	headers, query, responseHeaders httpContextValue[*ParameterBag]
-	method, host, path, userAgent   httpContextValue[string]
-	// Skip copying response headers if ResponseHeaders was never called.
-	responseHeadersUsed atomic.Bool
-
+	// Guard cached request bags and the response lifecycle.
+	// Never hold across I/O or callbacks.
+	mu sync.Mutex
+	// Zero leaves the response available; nonzero states prevent new operations.
+	state atomic.Uint32
 	// Transport initialization is independent of HTTP response completion.
-	transportReadPermission <-chan bool
-	transportReady          Callable
+	transportClosed atomic.Bool
+	responseUsers   int
+	closeErr        error
+	done            chan struct{}
+	stopContext     func() bool
+
+	// Request bags retain their identity and are initialized on first use.
+	headers, query *ParameterBag
 }
 
 // NewHttpContext creates a fully-initialized HttpContext. It panics if either
@@ -87,14 +83,13 @@ func NewHttpContext(w http.ResponseWriter, r *http.Request) *HttpContext {
 	}
 
 	c := &HttpContext{
-		EventEmitter: NewEventEmitter(),
-		request:      r,
-		response:     w,
-		ctx:          r.Context(),
-		done:         make(chan struct{}),
+		eventEmitter:    &eventEmitter{},
+		request:         r,
+		response:        w,
+		responseHeaders: w.Header(),
+		ctx:             r.Context(),
+		done:            make(chan struct{}),
 	}
-
-	c.statusCode.Store(http.StatusOK)
 
 	if c.ctx.Done() != nil {
 		// Cancellation may run before stopContext is assigned, so it bypasses Flush.
@@ -111,73 +106,40 @@ func (c *HttpContext) Request() *http.Request { return c.request }
 func (c *HttpContext) Context() context.Context { return c.ctx }
 
 func (c *HttpContext) Headers() *ParameterBag {
-	return c.headers.get(func() *ParameterBag { return NewParameterBag(c.request.Header) })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.headers == nil {
+		c.headers = NewParameterBag(c.request.Header)
+	}
+	return c.headers
 }
 
 func (c *HttpContext) Query() *ParameterBag {
-	return c.query.get(func() *ParameterBag { return NewParameterBag(c.request.URL.Query()) })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.query == nil {
+		c.query = NewParameterBag(c.request.URL.Query())
+	}
+	return c.query
 }
 
 func (c *HttpContext) Method() string {
-	return c.method.get(func() string { return strings.ToUpper(c.request.Method) })
-}
-
-func (c *HttpContext) Host() string {
-	return c.host.get(func() string {
-		host := strings.TrimSpace(c.request.Host)
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			return h
-		}
-		return host
-	})
-}
-
-func (c *HttpContext) Path() string {
-	return c.path.get(func() string {
-		path := strings.Trim(c.request.URL.Path, "/")
-		if path == "" {
-			return "/"
-		}
-		return path
-	})
+	return strings.ToUpper(c.request.Method)
 }
 
 func (c *HttpContext) UserAgent() string {
-	return c.userAgent.get(func() string { return c.request.Header.Get("User-Agent") })
+	value, _ := c.Headers().GetFirst("User-Agent")
+	return value
 }
-
-func (c *HttpContext) PathInfo() string { return c.request.URL.Path }
 
 func (c *HttpContext) Secure() bool { return c.request.TLS != nil }
 
 func (c *HttpContext) Response() http.ResponseWriter { return c.response }
 
-func (c *HttpContext) ResponseHeaders() *ParameterBag {
-	c.responseHeadersUsed.Store(true)
-	return c.responseHeaders.get(func() *ParameterBag { return NewParameterBag(c.response.Header()) })
-}
-
-// SetStatusCode sets the HTTP status code to be used by the next Write.
-// Returns ErrInvalidStatusCode for values outside [100, 599], or
-// ErrResponseAlreadyWritten if a response has already been written.
-//
-// Set the status before calling Write; concurrent status changes need not
-// affect a response whose write has already started.
-func (c *HttpContext) SetStatusCode(code int) error {
-	if code < minStatusCode || code > maxStatusCode {
-		return ErrInvalidStatusCode
-	}
-	if c.IsDone() {
-		return ErrResponseAlreadyWritten
-	}
-	c.statusCode.Store(int32(code))
-	return nil
-}
-
-// GetStatusCode returns the currently configured status code (default 200).
-func (c *HttpContext) GetStatusCode() int {
-	return int(c.statusCode.Load())
-}
+// ResponseHeaders returns the header map captured during construction so reads
+// do not call ResponseWriter.Header concurrently. Modify headers before committing
+// the response and serialize access whenever a goroutine modifies the map.
+func (c *HttpContext) ResponseHeaders() http.Header { return c.responseHeaders }
 
 // IsDone reports whether Write has claimed the response or finalization was requested.
 func (c *HttpContext) IsDone() bool {
@@ -185,7 +147,7 @@ func (c *HttpContext) IsDone() bool {
 }
 
 // Done closes after finalization is requested and all response operations finish,
-// before Cleanup and close listeners run. Use Context().Done() for cancellation
+// before close listeners run. Use Context().Done() for cancellation
 // while preparing or writing a response.
 func (c *HttpContext) Done() <-chan struct{} {
 	return c.done
@@ -195,7 +157,7 @@ func (c *HttpContext) Done() <-chan struct{} {
 // finalized it normally. It does not imply that the body write has finished
 // or succeeded. Cancellation before either operation leaves it false.
 func (c *HttpContext) ResponseCommitted() bool {
-	return c.state.Load()&httpResponseCommitted != 0
+	return c.state.Load() == httpResponseCommitted
 }
 
 // BeginResponse keeps ResponseWriter valid while preparing an asynchronous
@@ -216,16 +178,22 @@ func (c *HttpContext) BeginResponse() bool {
 func (c *HttpContext) EndResponse() {
 	c.mu.Lock()
 	c.responseUsers--
-	finished := c.completeResponseLocked()
+	c.completeResponseLocked()
 	c.mu.Unlock()
-	if finished {
-		c.finishClose()
-	}
 }
 
-// Write commits the response. It may be called at most once; subsequent
-// invocations return ErrResponseAlreadyWritten.
+// Write implements io.Writer by committing a response with status 200.
 func (c *HttpContext) Write(data []byte) (int, error) {
+	return c.WriteResponse(http.StatusOK, data)
+}
+
+// WriteResponse commits the status code and response body together. It may be
+// called at most once; subsequent calls return ErrResponseAlreadyWritten.
+// Invalid status codes outside [100, 599] leave the response available.
+func (c *HttpContext) WriteResponse(status int, data []byte) (int, error) {
+	if status < minStatusCode || status > maxStatusCode {
+		return 0, ErrInvalidStatusCode
+	}
 	c.mu.Lock()
 	if c.IsDone() {
 		c.mu.Unlock()
@@ -234,15 +202,17 @@ func (c *HttpContext) Write(data []byte) (int, error) {
 	c.state.Store(httpResponseCommitted)
 	c.responseUsers++
 	c.mu.Unlock()
-	defer c.finishWrite()
-	c.flushResponseHeaders()
-	c.response.WriteHeader(c.GetStatusCode())
+	defer c.EndResponse()
+	if c.stopContext != nil {
+		c.stopContext()
+	}
+	c.response.WriteHeader(status)
 	return c.response.Write(data)
 }
 
 // Flush requests finalization without writing a response body. An active Write
 // or BeginResponse scope delays Done; Flush does not wait for those operations.
-// Repeated calls do not wait for an ongoing Cleanup callback.
+// Repeated calls do not wait for close listeners.
 func (c *HttpContext) Flush() {
 	if c.stopContext != nil {
 		c.stopContext()
@@ -250,137 +220,45 @@ func (c *HttpContext) Flush() {
 	c.requestClose(nil)
 }
 
-// finishWrite ends the write and requests normal finalization in one critical
-// section. An outer preparation scope may still own the response.
-func (c *HttpContext) finishWrite() {
-	if c.stopContext != nil {
-		c.stopContext()
-	}
-	c.mu.Lock()
-	c.state.Store(c.state.Load() | httpContextFinalizing)
-	c.responseUsers--
-	finished := c.completeResponseLocked()
-	c.mu.Unlock()
-	if finished {
-		c.finishClose()
-	}
-}
-
 // requestClose records the first finalization request. A response already
 // committed by Write keeps ownership when its request context is canceled.
 func (c *HttpContext) requestClose(err error) {
 	c.mu.Lock()
-	state := c.state.Load()
-	if state&httpContextFinalizing != 0 || (err != nil && state&httpResponseCommitted != 0) {
+	if c.IsDone() {
 		c.mu.Unlock()
 		return
 	}
 	c.closeErr = err
-	c.state.Store(state | httpContextFinalizing)
-	finished := c.completeResponseLocked()
+	c.state.Store(httpResponseFinalizing)
+	c.completeResponseLocked()
 	c.mu.Unlock()
-	if finished {
-		c.finishClose()
-	}
 }
 
 // completeResponseLocked publishes completion after the last response operation.
 // Call only while holding mu, after requesting finalization or releasing an operation.
-func (c *HttpContext) completeResponseLocked() bool {
-	state := c.state.Load()
-	if c.responseUsers != 0 || state&httpContextFinalizing == 0 {
-		return false
+func (c *HttpContext) completeResponseLocked() {
+	if c.responseUsers != 0 || !c.IsDone() {
+		return
 	}
 	if c.closeErr == nil {
-		c.state.Store(state | httpResponseCommitted)
+		c.state.Store(httpResponseCommitted)
 	}
 	close(c.done)
-	return true
-}
-
-// Done is already closed and closeErr is immutable. No lock is held across callbacks.
-func (c *HttpContext) finishClose() {
-	if c.Cleanup != nil {
-		c.Cleanup()
+	if c.ListenerCount("close") == 0 {
+		c.Clear()
+		return
 	}
+	// Completion is published before listeners run. Never wait for this
+	// goroutine while holding mu; close listeners may reenter the context.
 	go func() {
 		c.Emit("close", c.closeErr)
 		c.Clear()
 	}()
 }
 
-// flushResponseHeaders copies any headers staged in the ParameterBag into the
-// underlying http.Header. It is a no-op when the bag was never materialized.
-func (c *HttpContext) flushResponseHeaders() {
-	if !c.responseHeadersUsed.Load() {
-		return
-	}
-	dst := c.response.Header()
-	for key, values := range c.ResponseHeaders().All() {
-		if len(values) > 0 {
-			// All returns detached slices, which the response can use directly.
-			dst[http.CanonicalHeaderKey(key)] = values
-		}
-	}
-}
-
-// SetTransportReadPermission publishes the single-reader initialization result.
-// Set it before constructing the transport; do not replace it while in use.
-func (c *HttpContext) SetTransportReadPermission(permission <-chan bool) {
-	c.mu.Lock()
-	c.transportReadPermission = permission
-	c.mu.Unlock()
-}
-
-// TransportReadPermission returns the initialization result channel.
-// Only true permits reading; nil preserves standalone automatic startup.
-func (c *HttpContext) TransportReadPermission() <-chan bool {
-	c.mu.Lock()
-	permission := c.transportReadPermission
-	c.mu.Unlock()
-	return permission
-}
-
-// SetTransportReady registers the callback before initialization completes.
-// Passing nil discards a pending callback without invoking it.
-func (c *HttpContext) SetTransportReady(ready Callable) {
-	c.mu.Lock()
-	c.transportReady = ready
-	c.mu.Unlock()
-}
-
-// TakeTransportReady removes and returns the callback for the caller to invoke
-// after successful initialization. The callback runs outside the context lock.
-func (c *HttpContext) TakeTransportReady() Callable {
-	c.mu.Lock()
-	ready := c.transportReady
-	c.transportReady = nil
-	c.mu.Unlock()
-	return ready
-}
-
-// httpContextValue preserves OnceValue's initialization and panic semantics
-// without retaining an initializer function for every context accessor.
-type httpContextValue[T any] struct {
-	once       sync.Once
-	valid      bool
-	value      T
-	panicValue any
-}
-
-func (v *httpContextValue[T]) get(load func() T) T {
-	v.once.Do(func() {
-		defer func() {
-			if !v.valid {
-				v.panicValue = recover()
-				panic(v.panicValue)
-			}
-		}()
-		v.value = load()
-		v.valid = true
-	})
-	if !v.valid {
-		panic(v.panicValue)
-	}
-	return v.value
+// ClaimTransportClose assigns the upgraded connection's final close to one caller.
+// A raw close listener may also claim it when the connection closes externally.
+// It is independent of HTTP response completion and holds no lock during cleanup.
+func (c *HttpContext) ClaimTransportClose() bool {
+	return c.transportClosed.CompareAndSwap(false, true)
 }

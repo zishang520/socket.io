@@ -3,8 +3,8 @@ package transports
 
 import (
 	"errors"
-	"io"
 	"net"
+	"sync/atomic"
 	"time"
 
 	ws "github.com/gorilla/websocket"
@@ -17,8 +17,6 @@ import (
 
 var wsLog = log.NewLog("engine:ws")
 
-var newWebSocketPreparedMessage = ws.NewPreparedMessage
-
 type webSocketPreparedFrame interface {
 	PreparedWebSocketFrame(func(types.BufferInterface) (any, error)) (any, error)
 }
@@ -28,8 +26,9 @@ type websocket struct {
 
 	idleTimeout time.Duration
 
-	socket     *types.WebSocketConn
-	writeQueue *queue.Queue
+	socket      *types.WebSocketConn
+	writeQueue  *queue.Queue
+	initialized atomic.Bool
 }
 
 // WebSocket transport
@@ -52,8 +51,8 @@ func NewWebSocket(ctx *types.HttpContext) Websocket {
 func (w *websocket) Construct(ctx *types.HttpContext) {
 	w.Transport.Construct(ctx)
 
-	w.idleTimeout = ctx.IdleTimeout
-	w.socket = ctx.Websocket
+	w.idleTimeout = time.Duration(ctx.IdleTimeout.Load())
+	w.socket = ctx.Websocket.Load()
 	w.writeQueue = queue.New()
 
 	_ = w.socket.On("error", func(errs ...any) {
@@ -65,8 +64,17 @@ func (w *websocket) Construct(ctx *types.HttpContext) {
 
 	w.SetWritable(true)
 	w.SetPerMessageDeflate(nil)
+}
 
-	StartReader(w, ctx.TransportReadPermission(), w.message)
+// Init starts reading once the transport's listeners are ready.
+func (w *websocket) Init() {
+	if !w.initialized.CompareAndSwap(false, true) {
+		return
+	}
+	if state := w.ReadyState(); state == "closing" || state == "closed" {
+		return
+	}
+	go w.message()
 }
 
 // Transport name
@@ -79,19 +87,16 @@ func (w *websocket) HandlesUpgrades() bool {
 	return true
 }
 
-func (w *websocket) _error(err error) {
-	if ws.IsUnexpectedCloseError(err) || errors.Is(err, net.ErrClosed) {
-		w.socket.Emit("close")
-	} else {
+func (w *websocket) onReadError(err error) {
+	if !ws.IsUnexpectedCloseError(err) && !errors.Is(err, net.ErrClosed) {
 		w.socket.Emit("error", err)
 	}
 }
 
 // Receiving Messages
 func (w *websocket) message() {
-	// Guarantee cleanup on any exit path — covers errors that _error()
-	// routes as "error" (not "close") on the socket and any future paths
-	// that return without calling _error at all.
+	// The reader owns its terminal close notification. Error listeners may
+	// already have closed the transport before this final cleanup.
 	defer func() {
 		if !w.writeQueue.IsShuttingDown() {
 			w.socket.Emit("close")
@@ -104,45 +109,25 @@ func (w *websocket) message() {
 		}
 		mt, message, err := w.socket.NextReader()
 		if err != nil {
-			w._error(err)
+			w.onReadError(err)
 			return
 		}
 
-		switch mt {
-		case ws.BinaryMessage:
-			read := types.NewBytesBuffer(nil)
-			if _, err := read.ReadFrom(message); err != nil {
-				w._error(err)
-			} else {
-				w.onMessage(read)
-			}
-		case ws.TextMessage:
-			read := types.NewStringBuffer(nil)
-			if _, err := read.ReadFrom(message); err != nil {
-				w._error(err)
-			} else {
-				w.onMessage(read)
-			}
-		case ws.CloseMessage:
-			w.socket.Emit("close")
-			if c, ok := message.(io.Closer); ok {
-				_ = c.Close()
-			}
+		var data types.BufferInterface
+		if mt == ws.TextMessage {
+			data = types.NewStringBuffer(nil)
+		} else {
+			data = types.NewBytesBuffer(nil)
+		}
+		if _, err := data.ReadFrom(message); err != nil {
+			w.onReadError(err)
 			return
-		case ws.PingMessage:
-		case ws.PongMessage:
 		}
-		if c, ok := message.(io.Closer); ok {
-			_ = c.Close()
+		if log.DEBUG.Load() {
+			wsLog.Debug(`websocket received "%s"`, data)
 		}
+		w.OnData(data)
 	}
-}
-
-func (w *websocket) onMessage(data types.BufferInterface) {
-	if log.DEBUG.Load() {
-		wsLog.Debug(`websocket received "%s"`, data)
-	}
-	w.OnData(data)
 }
 
 // Writes a packet payload.
@@ -153,45 +138,49 @@ func (w *websocket) Send(packets []*packet.Packet) {
 
 // send runs exclusively on writeQueue, including its completion events.
 func (w *websocket) send(packets []*packet.Packet) {
-	defer func() {
-		w.Emit("drain")
-		w.SetWritable(true)
-		w.Emit("ready")
-	}()
-
 	for _, packet := range packets {
-		// always creates a new object since ws modifies it
-		compress := true
-		if packet.Options != nil {
-			if packet.Options.Compress != nil && !*packet.Options.Compress {
-				compress = false
+		options := packet.Options
+		var err error
+		if options != nil && options.WsPreEncodedFrame != nil && w.PerMessageDeflate() == nil {
+			var prepared *ws.PreparedMessage
+			prepared, err = websocketPreparedMessage(packet)
+			if err == nil {
+				err = w.socket.WritePreparedMessage(prepared)
 			}
-
-			if w.PerMessageDeflate() == nil && packet.Options.WsPreEncodedFrame != nil {
-				pm, err := websocketPreparedMessage(packet)
-				if err != nil {
-					wsLog.Debug(`Send Error "%s"`, err.Error())
-					w._error(err)
-					return
-				}
-				if err := w.socket.WritePreparedMessage(pm); err != nil {
-					wsLog.Debug(`Send Error "%s"`, err.Error())
-					w._error(err)
-					return
-				}
-				continue
-
+		} else {
+			var data types.BufferInterface
+			data, err = w.Parser().EncodePacket(packet, w.SupportsBinary())
+			if err == nil {
+				compress := options == nil || options.Compress == nil || *options.Compress
+				err = w.write(data, compress)
 			}
 		}
-
-		data, err := w.Parser().EncodePacket(packet, w.SupportsBinary())
 		if err != nil {
 			wsLog.Debug(`Send Error "%s"`, err.Error())
-			w._error(err)
+			w.socket.Emit("error", err)
 			return
 		}
-		w.write(data, compress)
 	}
+	w.Emit("drain")
+	// Drain listeners may close the transport synchronously.
+	if state := w.ReadyState(); state == "closing" || state == "closed" {
+		return
+	}
+	w.SetWritable(true)
+	// Closing may race completion after the first state check.
+	if state := w.ReadyState(); state == "closing" || state == "closed" {
+		w.SetWritable(false)
+		return
+	}
+	w.Emit("ready")
+}
+
+func buildWSBinaryFrame(data types.BufferInterface) (any, error) {
+	return ws.NewPreparedMessage(ws.BinaryMessage, data.Bytes())
+}
+
+func buildWSTextFrame(data types.BufferInterface) (any, error) {
+	return ws.NewPreparedMessage(ws.TextMessage, data.Bytes())
 }
 
 func websocketPreparedMessage(packet *packet.Packet) (*ws.PreparedMessage, error) {
@@ -201,11 +190,11 @@ func websocketPreparedMessage(packet *packet.Packet) (*ws.PreparedMessage, error
 		messageType = ws.TextMessage
 	}
 
-	build := func(data types.BufferInterface) (any, error) {
-		return newWebSocketPreparedMessage(messageType, data.Bytes())
-	}
-
 	if cached, ok := frame.(webSocketPreparedFrame); ok {
+		build := buildWSBinaryFrame
+		if messageType == ws.TextMessage {
+			build = buildWSTextFrame
+		}
 		prepared, err := cached.PreparedWebSocketFrame(build)
 		if err != nil {
 			return nil, err
@@ -217,11 +206,7 @@ func websocketPreparedMessage(packet *packet.Packet) (*ws.PreparedMessage, error
 		return pm, nil
 	}
 
-	pm, err := build(frame)
-	if err != nil {
-		return nil, err
-	}
-	return pm.(*ws.PreparedMessage), nil
+	return ws.NewPreparedMessage(messageType, frame.Bytes())
 }
 
 func isStringBuffer(data any) bool {
@@ -229,11 +214,10 @@ func isStringBuffer(data any) bool {
 	return ok
 }
 
-func (w *websocket) write(data types.BufferInterface, compress bool) {
-	if w.PerMessageDeflate() != nil {
-		if data.Len() < w.PerMessageDeflate().Threshold {
-			compress = false
-		}
+func (w *websocket) write(data types.BufferInterface, compress bool) error {
+	deflate := w.PerMessageDeflate()
+	if deflate != nil && data.Len() < deflate.Threshold {
+		compress = false
 	}
 	if log.DEBUG.Load() {
 		wsLog.Debug(`writing %#v`, data)
@@ -241,24 +225,11 @@ func (w *websocket) write(data types.BufferInterface, compress bool) {
 
 	w.socket.EnableWriteCompression(compress)
 	mt := ws.BinaryMessage
-	if _, ok := data.(*types.StringBuffer); ok {
+	if isStringBuffer(data) {
 		mt = ws.TextMessage
 	}
-	write, err := w.socket.NextWriter(mt)
-	if err != nil {
-		w._error(err)
-		return
-	}
-	defer func() {
-		if err := write.Close(); err != nil {
-			w._error(err)
-			return
-		}
-	}()
-	if _, err := io.Copy(write, data); err != nil {
-		w._error(err)
-		return
-	}
+	// EncodePacket has already consumed the caller's reader into this buffer.
+	return w.socket.WriteMessage(mt, data.Bytes())
 }
 
 // OnClose releases the write queue and hijacked connection for every close path,
@@ -266,12 +237,14 @@ func (w *websocket) write(data types.BufferInterface, compress bool) {
 func (w *websocket) OnClose() {
 	w.writeQueue.TryClose()
 	w.Transport.OnClose()
-	_ = w.socket.Close()
+	w.SetWritable(false)
+	_ = w.socket.Conn.Close()
 }
 
 // Closes the transport.
 func (w *websocket) DoClose(fn types.Callable) {
 	wsLog.Debug(`closing`)
+	w.SetWritable(false)
 	w.writeQueue.TryClose()
 	defer func() { _ = w.socket.Close() }()
 	if fn != nil {

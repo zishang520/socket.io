@@ -20,7 +20,7 @@ import (
 )
 
 // Model an external transport waiting for its backend after New returns.
-// It uses only exported APIs, including the shared stream-reader boundary.
+// It uses only exported APIs, including explicit transport initialization.
 type deferredTransport struct {
 	transports.Transport
 	ctx         *types.HttpContext
@@ -30,9 +30,20 @@ type deferredTransport struct {
 	backend     chan struct{}
 	closed      chan struct{}
 	closing     atomic.Bool
+	initCalls   atomic.Int32
 }
 
 func (t *deferredTransport) Name() string { return t.name }
+
+func (t *deferredTransport) Init() {
+	if t.initCalls.Add(1) != 1 {
+		return
+	}
+	if state := t.ReadyState(); state == "closing" || state == "closed" {
+		return
+	}
+	go t.read()
+}
 
 func (t *deferredTransport) read() {
 	defer close(t.readerDone)
@@ -45,12 +56,13 @@ func (t *deferredTransport) read() {
 	t.SetReadyState("open")
 	t.SetWritable(true)
 	t.Emit("ready")
-	if t.ctx.Websocket == nil {
+	conn := t.ctx.Websocket.Load()
+	if conn == nil {
 		return
 	}
 	defer t.Close()
 	for {
-		_, data, err := t.ctx.Websocket.ReadMessage()
+		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return
 		}
@@ -59,11 +71,11 @@ func (t *deferredTransport) read() {
 }
 
 func (t *deferredTransport) Send(packets []*packet.Packet) {
-	if t.ctx.Websocket != nil {
+	if conn := t.ctx.Websocket.Load(); conn != nil {
 		for _, value := range packets {
 			data, err := t.Parser().EncodePacket(value, true)
 			if err == nil {
-				err = t.ctx.Websocket.WriteMessage(websocket.TextMessage, data.Bytes())
+				err = conn.WriteMessage(websocket.TextMessage, data.Bytes())
 			}
 			if err != nil {
 				t.OnError("external transport write", err)
@@ -87,8 +99,8 @@ func (t *deferredTransport) Send(packets []*packet.Packet) {
 func (t *deferredTransport) DoClose(done types.Callable) {
 	if t.closing.CompareAndSwap(false, true) {
 		close(t.closed)
-		if t.ctx.Websocket != nil {
-			_ = t.ctx.Websocket.Conn.Close()
+		if conn := t.ctx.Websocket.Load(); conn != nil {
+			_ = conn.Conn.Close()
 		}
 		t.OnClose()
 	}
@@ -118,7 +130,6 @@ func (b *deferredTransportBuilder) New(ctx *types.HttpContext) transports.Transp
 	transport.Prototype(transport)
 	transport.Construct(ctx)
 	transport.SetReadyState("opening")
-	transports.StartReader(transport, ctx.TransportReadPermission(), transport.read)
 	b.created <- transport
 	return transport
 }
@@ -170,6 +181,10 @@ func TestExternalOpeningTransportHandshake(t *testing.T) {
 	}()
 	transport = awaitExtension(t, builder.created, "external transport construction")
 	awaitExtension(t, connected, "external connection publication")
+	awaitExtension(t, transport.initialized, "external transport Init")
+	if transport.initCalls.Load() != 1 {
+		t.Fatalf("transport Init calls=%d, want 1", transport.initCalls.Load())
+	}
 	if transport.ReadyState() != "opening" || transport.Writable() {
 		t.Fatal("transport did not retain its asynchronous opening state")
 	}
@@ -223,6 +238,9 @@ func TestExternalOpeningTransportUpgrade(t *testing.T) {
 			transport := awaitExtension(t, builder.created, "upgrade transport construction")
 			t.Cleanup(func() { transport.Close() })
 			awaitExtension(t, transport.initialized, "upgrade listener initialization")
+			if transport.initCalls.Load() != 1 {
+				t.Fatalf("candidate Init calls=%d, want 1", transport.initCalls.Load())
+			}
 			if transport.ReadyState() != "opening" || !socket.Upgrading() {
 				t.Fatal("upgrade candidate was rejected before backend readiness")
 			}

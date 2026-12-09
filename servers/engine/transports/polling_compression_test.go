@@ -2,8 +2,8 @@ package transports
 
 import (
 	"bytes"
-	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"io"
 	"net/http"
@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -80,7 +81,11 @@ func decodePollingCompression(t *testing.T, encoding string, body []byte) []byte
 		}
 		reader = gzipReader
 	case "deflate":
-		reader = flate.NewReader(input)
+		zlibReader, err := zlib.NewReader(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = zlibReader
 	case "br":
 		reader = io.NopCloser(brotli.NewReader(input))
 	case "zstd":
@@ -98,6 +103,71 @@ func decodePollingCompression(t *testing.T, encoding string, body []byte) []byte
 		t.Fatal(err)
 	}
 	return decoded
+}
+
+func TestPollingCompressionNegotiationOverHTTP(t *testing.T) {
+	const payload = "4HTTP compression negotiation payload"
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := types.NewHttpContext(w, r)
+		defer ctx.Flush()
+		transport := NewPolling(ctx)
+		defer transport.OnClose()
+		transport.SetHttpCompression(&types.HttpCompression{Threshold: 1})
+		transport.DoWrite(ctx, types.NewStringBufferString(payload), nil, func(err error) {
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}))
+	defer network.Close()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}, Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+	for _, test := range []struct {
+		name    string
+		accept  []string
+		encoded string
+	}{
+		{"absent", nil, ""},
+		{"gzip_excluded", []string{"gzip;q=0"}, ""},
+		{"br_excluded", []string{"br;q=0"}, ""},
+		{"whole_token", []string{"xgzip"}, ""},
+		{"case_insensitive", []string{"GZIP"}, "gzip"},
+		{"quality", []string{"gzip;q=0.2, br;q=1"}, "br"},
+		{"server_tie_preference", []string{"br, gzip"}, "gzip"},
+		{"wildcard", []string{"*"}, "gzip"},
+		{"wildcard_exact_exclusion", []string{"*;q=0.5, gzip;q=0"}, "deflate"},
+		{"multiple_header_lines", []string{"br;q=1", "gzip;q=0.2"}, "br"},
+		{"duplicate_token", []string{"gzip;q=0, gzip;q=0.7"}, "gzip"},
+		{"invalid_quality", []string{"gzip;q=invalid"}, ""},
+		{"out_of_range", []string{"gzip;q=1.1, br;q=-1"}, ""},
+		{"nan_quality", []string{"gzip;q=NaN"}, ""},
+		{"identity", []string{"identity"}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request, err := http.NewRequest(http.MethodGet, network.URL+"/?EIO=4", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, value := range test.accept {
+				request.Header.Add("Accept-Encoding", value)
+			}
+			response, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, readErr := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if readErr != nil || response.StatusCode != http.StatusOK || response.Header.Get("Content-Encoding") != test.encoded {
+				t.Fatalf("status=%d encoding=%q want=%q error=%v body=%x", response.StatusCode, response.Header.Get("Content-Encoding"), test.encoded, readErr, body)
+			}
+			if test.encoded != "" {
+				body = decodePollingCompression(t, test.encoded, body)
+			}
+			if string(body) != payload {
+				t.Fatalf("decoded payload=%q", body)
+			}
+		})
+	}
 }
 
 func TestPollingCompressionBypass(t *testing.T) {
@@ -187,5 +257,15 @@ func BenchmarkPollingCompression(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkPollingEncodingSelection(b *testing.B) {
+	headers := []string{"gzip, deflate;q=0.5, br;q=0.8, zstd;q=0"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := selectPollingEncoding(headers); got != "gzip" {
+			b.Fatalf("selected=%q", got)
+		}
 	}
 }

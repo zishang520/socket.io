@@ -47,50 +47,42 @@ func TestHttpContextResponseCommitSurvivesRequestCancellation(t *testing.T) {
 	}
 }
 
-func TestHttpContextCleanupCanReenterFlush(t *testing.T) {
+func TestHttpContextCloseListenerCanReenterFlush(t *testing.T) {
 	ctx := NewHttpContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
-	ctx.Cleanup = ctx.Flush
 	finished := make(chan struct{})
-	go func() {
+	_ = ctx.Once("close", func(...any) {
 		ctx.Flush()
 		close(finished)
-	}()
+	})
+	ctx.Flush()
 	select {
 	case <-finished:
 	case <-time.After(time.Second):
-		t.Fatal("Cleanup could not reenter Flush")
+		t.Fatal("close listener could not reenter Flush")
 	}
 }
 
 func TestHttpContextConcurrentFlushFinalizesOnce(t *testing.T) {
 	ctx := NewHttpContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 	const callers = 16
-	var cleanups atomic.Int32
-	cleanupEntered, cleanupFinished := make(chan struct{}), make(chan struct{})
+	var closes atomic.Int32
+	entered := make(chan struct{}, callers)
+	closed := make(chan struct{}, callers)
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	ctx.Cleanup = func() {
-		cleanups.Add(1)
+	_ = ctx.On("close", func(...any) {
+		closes.Add(1)
 		if !ctx.IsDone() {
-			t.Error("Cleanup ran before the context was marked done")
+			t.Error("close listener ran before the context was marked done")
 		}
 		select {
 		case <-ctx.Done():
 		default:
-			t.Error("Cleanup ran before Done was closed")
+			t.Error("close listener ran before Done was closed")
 		}
-		close(cleanupEntered)
+		entered <- struct{}{}
 		<-resume
-		close(cleanupFinished)
-	}
-	closed := make(chan struct{}, callers)
-	_ = ctx.On("close", func(...any) {
-		select {
-		case <-cleanupFinished:
-		default:
-			t.Error("close event ran before Cleanup completed")
-		}
 		closed <- struct{}{}
 	})
 
@@ -112,14 +104,20 @@ func TestHttpContextConcurrentFlushFinalizesOnce(t *testing.T) {
 	}
 	close(start)
 	select {
-	case <-cleanupEntered:
+	case <-entered:
 	case <-time.After(time.Second):
-		t.Fatal("concurrent Flush did not begin Cleanup")
+		t.Fatal("concurrent Flush did not emit close")
+	}
+	finished := make(chan struct{})
+	go func() { workers.Wait(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("Flush waited for a blocked close listener")
 	}
 	release()
-	workers.Wait()
-	if count := cleanups.Load(); count != 1 {
-		t.Fatalf("Cleanup ran %d times, want 1", count)
+	if count := closes.Load(); count != 1 {
+		t.Fatalf("close listener ran %d times, want 1", count)
 	}
 	select {
 	case <-closed:
@@ -167,10 +165,12 @@ func TestHttpContextFinalizationDuringWriteWaitsForWriter(t *testing.T) {
 					resume: resume, err: writeErr,
 				}
 				ctx := NewHttpContext(writer, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(parent))
-				var cleanups atomic.Int32
-				ctx.Cleanup = func() { cleanups.Add(1) }
-				closed := make(chan struct{})
-				_ = ctx.Once("close", func(...any) { close(closed) })
+				var closes atomic.Int32
+				closed := make(chan struct{}, 2)
+				_ = ctx.On("close", func(...any) {
+					closes.Add(1)
+					closed <- struct{}{}
+				})
 				written := make(chan error, 1)
 				go func() { _, err := ctx.Write([]byte("response")); written <- err }()
 				select {
@@ -198,8 +198,8 @@ func TestHttpContextFinalizationDuringWriteWaitsForWriter(t *testing.T) {
 					t.Fatal("finalization released a response whose writer was still active")
 				case <-time.After(30 * time.Millisecond):
 				}
-				if cleanups.Load() != 0 || !ctx.ResponseCommitted() {
-					t.Fatal("finalization cleaned up the active response")
+				if closes.Load() != 0 || !ctx.ResponseCommitted() {
+					t.Fatal("finalization closed the active response")
 				}
 				release()
 				select {
@@ -221,8 +221,8 @@ func TestHttpContextFinalizationDuringWriteWaitsForWriter(t *testing.T) {
 					t.Fatal("finished Write did not emit close")
 				}
 				ctx.Flush()
-				if cleanups.Load() != 1 {
-					t.Fatal("response cleanup did not run exactly once")
+				if closes.Load() != 1 {
+					t.Fatal("response did not emit close exactly once")
 				}
 			})
 		}
@@ -345,96 +345,5 @@ func TestHttpContextResponsePreparationDelaysFinalization(t *testing.T) {
 				t.Fatal("finalized context accepted new response preparation")
 			}
 		})
-	}
-}
-
-func TestHttpContextTransportReadPermissionConcurrentAccess(t *testing.T) {
-	ctx := NewHttpContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
-	t.Cleanup(ctx.Flush)
-	permissions := []<-chan bool{nil, make(chan bool), make(chan bool)}
-	for _, permission := range permissions {
-		ctx.SetTransportReadPermission(permission)
-		if ctx.TransportReadPermission() != permission {
-			t.Fatal("read permission did not preserve the published channel")
-		}
-	}
-
-	start := make(chan struct{})
-	var workers sync.WaitGroup
-	for worker := range 16 {
-		workers.Go(func() {
-			<-start
-			for iteration := range 100 {
-				ctx.SetTransportReadPermission(permissions[(worker+iteration)%len(permissions)])
-				permission := ctx.TransportReadPermission()
-				if permission != nil && permission != permissions[1] && permission != permissions[2] {
-					t.Error("read permission returned an unpublished channel")
-				}
-			}
-		})
-	}
-	close(start)
-	workers.Wait()
-}
-
-func TestHttpContextTransportReadyHandoff(t *testing.T) {
-	ctx := NewHttpContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
-	t.Cleanup(ctx.Flush)
-	if ctx.TakeTransportReady() != nil {
-		t.Fatal("new context unexpectedly has a readiness callback")
-	}
-	var calls, taken atomic.Int32
-	callback := func() { calls.Add(1) }
-	ctx.SetTransportReady(callback)
-	if calls.Load() != 0 {
-		t.Fatal("registering the callback invoked it")
-	}
-	start := make(chan struct{})
-	var workers sync.WaitGroup
-	for range 16 {
-		workers.Go(func() {
-			<-start
-			if ready := ctx.TakeTransportReady(); ready != nil {
-				taken.Add(1)
-				ready()
-			}
-		})
-	}
-	close(start)
-	workers.Wait()
-	if taken.Load() != 1 || calls.Load() != 1 {
-		t.Fatalf("callback taken %d times and called %d times, want 1 each", taken.Load(), calls.Load())
-	}
-
-	ctx.SetTransportReady(callback)
-	ctx.SetTransportReady(nil)
-	if ctx.TakeTransportReady() != nil || calls.Load() != 1 {
-		t.Fatal("clearing readiness did not discard the pending callback without invoking it")
-	}
-
-	finished := make(chan struct{})
-	go func() {
-		ctx.SetTransportReady(func() {
-			ctx.SetTransportReady(callback)
-			if next := ctx.TakeTransportReady(); next != nil {
-				next()
-			} else {
-				t.Error("callback could not register and take the next callback")
-			}
-		})
-		if ready := ctx.TakeTransportReady(); ready != nil {
-			ready()
-		} else {
-			t.Error("readiness callback was lost before invocation")
-		}
-		close(finished)
-	}()
-	select {
-	case <-finished:
-	case <-time.After(time.Second):
-		t.Fatal("readiness callback could not reenter SetTransportReady/TakeTransportReady")
-	}
-	if calls.Load() != 2 || ctx.TakeTransportReady() != nil {
-		t.Fatal("reentrant callback did not complete and consume its registration")
 	}
 }

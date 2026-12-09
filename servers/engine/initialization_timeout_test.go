@@ -105,7 +105,7 @@ func TestInitializationTimeoutDuringTransportConstruction(t *testing.T) {
 			s.Prototype(s)
 			s.Construct(initializationTimeoutOptions())
 			s.create = func(name string, ctx *types.HttpContext) (transports.Transport, error) {
-				_ = ctx.Websocket.Once("close", func(...any) { markRawClosed() })
+				_ = ctx.Websocket.Load().Once("close", func(...any) { markRawClosed() })
 				if scenario.lateConstruct {
 					close(entered)
 					<-resume
@@ -114,6 +114,7 @@ func TestInitializationTimeoutDuringTransportConstruction(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
+				transport = &readinessInitTransport{Transport: transport}
 				_ = transport.Once("close", func(...any) { markTransportClosed() })
 				// Cancellation can win before a late constructor returns.
 				if transport.ReadyState() == "closed" {
@@ -145,6 +146,9 @@ func TestInitializationTimeoutDuringTransportConstruction(t *testing.T) {
 			readinessWait(t, handled, "late constructor return")
 			readinessWait(t, transportClosed, "late transport cancellation")
 			transport := <-made
+			if transport.(*readinessInitTransport).initCalls.Load() != 0 {
+				t.Fatal("timed-out constructor called transport Init")
+			}
 			if state := transport.ReadyState(); state != "closed" {
 				t.Fatalf("late transport state = %q, want closed", state)
 			}
@@ -157,7 +161,9 @@ func TestInitializationTimeoutDuringTransportConstruction(t *testing.T) {
 }
 
 func TestInitializationTimeoutDuringOpenFlush(t *testing.T) {
-	s := NewServer(initializationTimeoutOptions())
+	opts := initializationTimeoutOptions()
+	opts.SetTransports(types.NewSet[transports.TransportCtor](&readinessInitBuilder{TransportCtor: WebSocket}))
+	s := NewServer(opts)
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	initializing := make(chan Socket, 1)
@@ -197,8 +203,12 @@ func TestInitializationTimeoutDuringOpenFlush(t *testing.T) {
 	initializationTimeoutEmpty(t, s)
 	release()
 	readinessWait(t, handled, "OPEN flush callback return")
-	if conn.Request().TakeTransportReady() != nil {
-		t.Error("failed initialization retained its readiness callback")
+	if conn.Transport().(*readinessInitTransport).initCalls.Load() != 0 {
+		t.Error("failed initialization called transport Init")
+	}
+	implementation := conn.(*socket)
+	if implementation.pingIntervalTimer.Load() != nil || implementation.pingTimeoutTimer.Load() != nil {
+		t.Error("failed initialization installed a heartbeat timer")
 	}
 	// Cover multiple configured heartbeat intervals after resuming onOpen.
 	select {
@@ -219,7 +229,9 @@ func TestInitializationTimeoutDuringOpenFlush(t *testing.T) {
 }
 
 func TestInitializationTimeoutDuringConnectionCallback(t *testing.T) {
-	s := NewServer(initializationTimeoutOptions())
+	opts := initializationTimeoutOptions()
+	opts.SetTransports(types.NewSet[transports.TransportCtor](&readinessInitBuilder{TransportCtor: WebSocket}))
+	s := NewServer(opts)
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	initializing := make(chan Socket, 1)
@@ -253,8 +265,12 @@ func TestInitializationTimeoutDuringConnectionCallback(t *testing.T) {
 	initializationTimeoutEmpty(t, s)
 	release()
 	readinessWait(t, handled, "connection callback return")
-	if conn.Request().TakeTransportReady() != nil {
-		t.Error("failed initialization retained its readiness callback")
+	if conn.Transport().(*readinessInitTransport).initCalls.Load() != 0 {
+		t.Error("failed initialization called transport Init")
+	}
+	implementation := conn.(*socket)
+	if implementation.pingIntervalTimer.Load() != nil || implementation.pingTimeoutTimer.Load() != nil {
+		t.Error("failed initialization installed a heartbeat timer")
 	}
 	if state := conn.ReadyState(); state != "closed" {
 		t.Fatalf("resumed connection state = %q, want closed", state)

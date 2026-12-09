@@ -3,8 +3,9 @@ package engine
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -60,12 +61,6 @@ func (s *server) HttpServer() *types.HttpServer {
 	return s.httpServer
 }
 
-func (s *server) Init() {
-}
-
-func (s *server) Cleanup() {
-}
-
 func (s *server) CreateTransport(transportName string, ctx *types.HttpContext) (transports.Transport, error) {
 	if transport, ok := s.TransportsByName()[transportName]; ok {
 		return transport.New(ctx), nil
@@ -79,7 +74,26 @@ func (s *server) HandleRequest(ctx *types.HttpContext) {
 		serverLog.Debug(`handling "%s" http request "%s"`, ctx.Method(), ctx.Request().RequestURI)
 	}
 
-	callback := func(codeMessage *types.CodeMessage, errorContext map[string]any) {
+	var continuation struct {
+		claimed   atomic.Bool
+		completed sync.WaitGroup
+	}
+	continuation.completed.Add(1)
+	s.Proto().ApplyMiddlewares(ctx, func(err error) {
+		if !continuation.claimed.CompareAndSwap(false, true) {
+			return
+		}
+		defer continuation.completed.Done()
+		// Middleware may resume after the response ended or the request was canceled.
+		if ctx.IsDone() || ctx.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			s.emitAbortRequest(ctx, BAD_REQUEST, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+			return
+		}
+		codeMessage, errorContext := s.Proto().Verify(ctx, false)
+		// Verification may itself finish the response or cancel the request.
 		if ctx.IsDone() || ctx.Context().Err() != nil {
 			return
 		}
@@ -88,45 +102,59 @@ func (s *server) HandleRequest(ctx *types.HttpContext) {
 			return
 		}
 
-		if sid := ctx.Query().Peek("sid"); sid != "" {
-			serverLog.Debug("setting new request for existing client")
-			if socket, ok := s.Clients().Load(sid); ok {
-				// An upgrade can replace or discard the transport after Verify.
-				transport := socket.Transport()
-				if transport.Discarded() || transport.Name() != ctx.Query().Peek("transport") {
-					abortRequest(ctx, BAD_REQUEST, map[string]any{"name": "TRANSPORT_MISMATCH"})
-					return
-				}
-				transport.OnRequest(ctx)
-			} else {
-				abortRequest(ctx, UNKNOWN_SID, map[string]any{"sid": sid})
-			}
-		} else {
-			if codeMessage, t := s.Proto().Handshake(ctx.Query().Peek("transport"), ctx); t == nil {
+		query := ctx.Query()
+		sid := query.Peek("sid")
+		if sid == "" {
+			if codeMessage, t := s.Proto().Handshake(query.Peek("transport"), ctx); t == nil {
 				abortRequest(ctx, codeMessage, nil)
 			}
+			return
 		}
-	}
+		client, ok := s.Clients().Load(sid)
+		if !ok {
+			abortRequest(ctx, UNKNOWN_SID, map[string]any{"sid": sid})
+			return
+		}
+		// An upgrade can replace or discard the transport after Verify.
+		transport := client.Transport()
+		if transport.Discarded() || transport.Name() != query.Peek("transport") {
+			abortRequest(ctx, BAD_REQUEST, map[string]any{"name": "TRANSPORT_MISMATCH"})
+			return
+		}
+		transport.OnRequest(ctx)
+	})
 
+	// Wait for data to be written to the client.
+	<-ctx.Done()
+	// Cancellation retires a pending continuation, but an active Verify or
+	// transport dispatch must finish before its ResponseWriter is returned.
+	if continuation.claimed.CompareAndSwap(false, true) {
+		continuation.completed.Done()
+	}
+	continuation.completed.Wait()
+}
+
+// Handles an Engine.IO HTTP Upgrade.
+func (s *server) HandleUpgrade(ctx *types.HttpContext) {
+	// A request owns one upgrade continuation. Cancellation can retire a
+	// pending middleware, but cannot return its writer while it is in use.
+	var claimed atomic.Bool
+	completed := make(chan struct{})
 	s.Proto().ApplyMiddlewares(ctx, func(err error) {
+		if !claimed.CompareAndSwap(false, true) {
+			return
+		}
+		defer close(completed)
 		// Middleware may resume after the response ended or the request was canceled.
 		if ctx.IsDone() || ctx.Context().Err() != nil {
 			return
 		}
 		if err != nil {
-			callback(BAD_REQUEST, map[string]any{"name": "MIDDLEWARE_FAILURE"})
-		} else {
-			callback(s.Proto().Verify(ctx, false))
+			s.emitAbortUpgrade(ctx, BAD_REQUEST, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+			return
 		}
-	})
-
-	// Wait for data to be written to the client.
-	<-ctx.Done()
-}
-
-// Handles an Engine.IO HTTP Upgrade.
-func (s *server) HandleUpgrade(ctx *types.HttpContext) {
-	callback := func(codeMessage *types.CodeMessage, errorContext map[string]any) {
+		codeMessage, errorContext := s.Proto().Verify(ctx, true)
+		// Verification may itself finish the response or cancel the request.
 		if ctx.IsDone() || ctx.Context().Err() != nil {
 			return
 		}
@@ -135,62 +163,56 @@ func (s *server) HandleUpgrade(ctx *types.HttpContext) {
 			return
 		}
 
-		wsc := &types.WebSocketConn{EventEmitter: types.NewEventEmitter()}
-
 		ws := &websocket.Upgrader{
 			ReadBufferSize:    DefaultWSReadBufferSize,
 			WriteBufferSize:   DefaultWSWriteBufferSize,
 			EnableCompression: s.Opts().PerMessageDeflate() != nil,
-			Error: func(_ http.ResponseWriter, _ *http.Request, _ int, reason error) {
-				// response is written by emitAbortRequest below
-				wsc.Emit("error", reason)
-			},
+			// Keep errors on the single emitAbortRequest response path below.
+			Error: func(http.ResponseWriter, *http.Request, int, error) {},
 		}
 
-		if cors := s.Opts().Cors(); cors != nil && cors.Origin != nil {
+		if cors := s.Opts().Cors(); cors != nil {
 			ws.CheckOrigin = func(r *http.Request) bool {
 				origin := r.Header.Get("Origin")
-				if origin == "" {
+				if origin == "" || cors.Origin == nil {
 					return true
 				}
 				return cors.IsOriginAllowed(origin, cors.Origin)
 			}
 		}
 
-		// delegate to ws
-		if conn, err := ws.Upgrade(ctx.Response(), ctx.Request(), ctx.ResponseHeaders().All()); err != nil {
-			s.emitAbortRequest(ctx, BAD_REQUEST, map[string]any{"name": "UPGRADE_FAILURE"})
-			serverLog.Debug("websocket error before upgrade: %s", err.Error())
-		} else {
-			conn.SetReadLimit(s.Opts().MaxHttpBufferSize())
-			wsc.Conn = conn
-			s.onWebSocket(ctx, wsc)
+		// The HTTP response headers must be finalized before the 101 response.
+		headers := types.NewParameterBag(ctx.ResponseHeaders())
+		if ctx.Query().Peek("sid") == "" {
+			s.Emit("initial_headers", headers, ctx)
 		}
-	}
-
-	s.Proto().ApplyMiddlewares(ctx, func(err error) {
-		// Middleware may resume after the response ended or the request was canceled.
+		s.Emit("headers", headers, ctx)
 		if ctx.IsDone() || ctx.Context().Err() != nil {
 			return
 		}
+
+		conn, err := ws.Upgrade(ctx.Response(), ctx.Request(), headers.All())
 		if err != nil {
-			callback(BAD_REQUEST, map[string]any{"name": "MIDDLEWARE_FAILURE"})
-		} else {
-			callback(s.Proto().Verify(ctx, true))
+			s.emitAbortRequest(ctx, BAD_REQUEST, map[string]any{"name": "UPGRADE_FAILURE"})
+			serverLog.Debug("websocket error before upgrade: %s", err.Error())
+			return
 		}
+		conn.SetReadLimit(s.Opts().MaxHttpBufferSize())
+		s.onWebSocket(ctx, &types.WebSocketConn{EventEmitter: types.NewEventEmitter(), Conn: conn})
 	})
+	select {
+	case <-completed:
+	case <-ctx.Done():
+		if !claimed.CompareAndSwap(false, true) {
+			<-completed
+		}
+	}
 }
 
 // Called upon a ws.io connection.
 func (s *server) onWebSocket(ctx *types.HttpContext, wsc *types.WebSocketConn) {
-	onUpgradeError := func(...any) {
-		serverLog.Debug("websocket error before upgrade")
-		// wsc.close() not needed
-	}
-
-	_ = wsc.On("error", onUpgradeError)
-
-	transportName := ctx.Query().Peek("transport")
+	query := ctx.Query()
+	transportName := query.Peek("transport")
 	if transport, ok := s.TransportsByName()[transportName]; ok && !transport.HandlesUpgrades() {
 		serverLog.Debug("transport doesnt handle upgraded requests")
 		_ = wsc.Close()
@@ -198,46 +220,42 @@ func (s *server) onWebSocket(ctx *types.HttpContext, wsc *types.WebSocketConn) {
 	}
 
 	// get client id
-	id := ctx.Query().Peek("sid")
+	id := query.Peek("sid")
 
 	// keep a reference to the ws.Socket
-	ctx.Websocket = wsc
+	ctx.Websocket.Store(wsc)
 
 	if len(id) == 0 {
 		if codeMessage, t := s.Proto().Handshake(transportName, ctx); t == nil {
 			abortUpgrade(ctx, codeMessage, nil)
-		} else {
-			// transport error handling takes over
-			wsc.RemoveListener("error", onUpgradeError)
 		}
 		return
 	}
 
-	client, ok := s.Clients().Load(id)
-
-	if !ok {
-		serverLog.Debug("upgrade attempt for closed client")
-		_ = wsc.Close()
-	} else if client.Upgrading() {
-		serverLog.Debug("transport has already been trying to upgrade")
-		_ = wsc.Close()
-	} else if client.Upgraded() {
-		serverLog.Debug("transport had already been upgraded")
-		_ = wsc.Close()
-	} else {
-		serverLog.Debug("upgrading existing transport")
-
-		// transport error handling takes over
-		wsc.RemoveListener("error", onUpgradeError)
-
-		s.prepareUpgrade(transportName, ctx, client)
-	}
+	client, _ := s.Clients().Load(id)
+	s.prepareUpgrade(transportName, ctx, client)
 }
 
 func (s *server) prepareUpgrade(transportName string, ctx *types.HttpContext, client Socket) {
-	ctx.IdleTimeout = s.Opts().IdleTimeout()
+	ctx.IdleTimeout.Store(int64(s.Opts().IdleTimeout()))
 	var transport transports.Transport
 	if !withTransportInitialization(ctx, s.Opts().UpgradeTimeout(), func(aborted func() bool) bool {
+		switch {
+		case client == nil:
+			serverLog.Debug("upgrade attempt for closed client")
+			return false
+		case transportName == transports.WEBTRANSPORT && client.Protocol() != 4:
+			serverLog.Debug("WebTransport requires protocol version 4")
+			return false
+		case client.Upgrading():
+			serverLog.Debug("transport has already been trying to upgrade")
+			return false
+		case client.Upgraded():
+			serverLog.Debug("transport had already been upgraded")
+			return false
+		}
+		serverLog.Debug("upgrading existing transport")
+
 		var err error
 		transport, err = s.Proto().CreateTransport(transportName, ctx)
 		if err != nil {
@@ -250,14 +268,51 @@ func (s *server) prepareUpgrade(transportName string, ctx *types.HttpContext, cl
 		transport.SetPerMessageDeflate(s.Opts().PerMessageDeflate())
 		client.MaybeUpgrade(transport)
 		return true
-	}) && transport != nil {
-		transport.Close()
+	}) {
+		if transport != nil {
+			transport.Close()
+		}
+		return
+	}
+	transport.Init()
+}
+
+// OnWebTransportSession runs the registered middleware and AllowRequest before
+// accepting a WebTransport session. Origin checks apply both Engine.IO CORS
+// and the supplied WT server's policy.
+func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.Server) {
+	var claimed atomic.Bool
+	completed := make(chan struct{})
+	s.Proto().ApplyMiddlewares(ctx, func(err error) {
+		if !claimed.CompareAndSwap(false, true) {
+			return
+		}
+		defer close(completed)
+		if ctx.IsDone() || ctx.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			s.emitAbortRequest(ctx, BAD_REQUEST, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+			return
+		}
+		s.onWebTransportSession(ctx, wt)
+	})
+	select {
+	case <-completed:
+	case <-ctx.Done():
+		if !claimed.CompareAndSwap(false, true) {
+			<-completed
+		}
 	}
 }
 
-func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.Server) {
+func (s *server) onWebTransportSession(ctx *types.HttpContext, wt *webtransport.Server) {
 	if allowRequest := s.Opts().AllowRequest(); allowRequest != nil {
-		if err := allowRequest(ctx); err != nil {
+		err := allowRequest(ctx)
+		if ctx.IsDone() || ctx.Context().Err() != nil {
+			return
+		}
+		if err != nil {
 			s.emitAbortRequest(ctx, FORBIDDEN, map[string]any{"message": err.Error()})
 			return
 		}
@@ -273,6 +328,9 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 		}
 	}
 
+	if ctx.IsDone() || ctx.Context().Err() != nil {
+		return
+	}
 	session, err := wt.Upgrade(ctx.Response(), ctx.Request())
 	if err != nil {
 		serverLog.Debug("upgrading failed: %s", err.Error())
@@ -296,10 +354,10 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 	wtc := webtrans.NewConn(session, stream, true, 0, 0, nil, nil, nil)
 	wtc.SetReadLimit(s.Opts().MaxHttpBufferSize())
 
-	ctx.WebTransport = &types.WebTransportConn{EventEmitter: types.NewEventEmitter(), Conn: wtc}
+	ctx.WebTransport.Store(&types.WebTransportConn{EventEmitter: types.NewEventEmitter(), Conn: wtc})
 
-	if s.Opts().IdleTimeout() > 0 {
-		_ = wtc.SetReadDeadline(time.Now().Add(s.Opts().IdleTimeout()))
+	if idleTimeout := s.Opts().IdleTimeout(); idleTimeout > 0 {
+		_ = wtc.SetReadDeadline(time.Now().Add(idleTimeout))
 	}
 
 	mt, message, err := wtc.NextReader()
@@ -309,36 +367,21 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 		return
 	}
 
-	var data types.BufferInterface
-
-	switch mt {
-	case webtrans.BinaryMessage:
-		data = types.NewBytesBuffer(nil)
-		if _, err := data.ReadFrom(message); err != nil {
-			serverLog.Debug("WebTransport handshake data read failed: %s", err.Error())
-			abortUpgrade(ctx, BAD_REQUEST, nil)
-			return
-		}
-	case webtrans.TextMessage:
-		data = types.NewStringBuffer(nil)
-		if _, err := data.ReadFrom(message); err != nil {
-			serverLog.Debug("WebTransport handshake data read failed: %s", err.Error())
-			abortUpgrade(ctx, BAD_REQUEST, nil)
-			return
-		}
+	if mt != webtrans.TextMessage {
+		serverLog.Debug("invalid WebTransport handshake")
+		abortUpgrade(ctx, BAD_REQUEST, nil)
+		return
 	}
-	if c, ok := message.(io.Closer); ok {
-		_ = c.Close()
+	payload := types.NewStringBuffer(nil)
+	if _, err := payload.ReadFrom(message); err != nil {
+		serverLog.Debug("WebTransport handshake data read failed: %s", err.Error())
+		abortUpgrade(ctx, BAD_REQUEST, nil)
+		return
 	}
 
 	utils.ClearTimeout(timeout)
 
-	value, _ := parser.Parserv4().DecodePacket(data)
-
-	if v, ok := value.Data.(io.Closer); ok {
-		defer func() { _ = v.Close() }()
-	}
-
+	value, _ := parser.Parserv4().DecodePacket(payload)
 	if value.Type != packet.OPEN {
 		serverLog.Debug("invalid WebTransport handshake")
 		abortUpgrade(ctx, BAD_REQUEST, nil)
@@ -347,7 +390,8 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 
 	// WebTransport uses protocol v4 for both new sessions and upgrades.
 	ctx.Query().Set("EIO", "4")
-	if data, ok := value.Data.(types.BufferInterface); ok && data.Len() == 0 {
+	// DecodePacket consumed the OPEN type byte from payload.
+	if payload.Len() == 0 {
 		if codeMessage, t := s.Proto().Handshake(transports.WEBTRANSPORT, ctx); t == nil {
 			abortUpgrade(ctx, codeMessage, nil)
 		}
@@ -358,47 +402,23 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 		Sid string `json:"sid"`
 	}
 
-	decoder := json.NewDecoder(value.Data)
-	if decoder.Decode(&wth) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if json.Unmarshal(payload.Bytes(), &wth) != nil || wth.Sid == "" {
 		serverLog.Debug("invalid WebTransport handshake")
 		abortUpgrade(ctx, BAD_REQUEST, nil)
 		return
 	}
 
-	if len(wth.Sid) == 0 {
-		serverLog.Debug("invalid WebTransport handshake")
-		abortUpgrade(ctx, BAD_REQUEST, nil)
-		return
-	}
-
-	client, ok := s.Clients().Load(wth.Sid)
-
-	if !ok {
-		serverLog.Debug("upgrade attempt for closed client")
-		_ = session.CloseWithError(0, "")
-	} else if client.Protocol() != 4 {
-		serverLog.Debug("WebTransport requires protocol version 4")
-		_ = session.CloseWithError(0, "")
-	} else if client.Upgrading() {
-		serverLog.Debug("transport has already been trying to upgrade")
-		_ = session.CloseWithError(0, "")
-	} else if client.Upgraded() {
-		serverLog.Debug("transport had already been upgraded")
-		_ = session.CloseWithError(0, "")
-	} else {
-		serverLog.Debug("upgrading existing transport")
-
-		s.prepareUpgrade(transports.WEBTRANSPORT, ctx, client)
-	}
+	client, _ := s.Clients().Load(wth.Sid)
+	s.prepareUpgrade(transports.WEBTRANSPORT, ctx, client)
 }
 
 // Captures upgrade requests for a types.HttpServer.
 func (s *server) Attach(server *types.HttpServer, opts any) {
 	options, _ := opts.(config.AttachOptionsInterface)
-	path := s.ComputePath(options)
+	path := s.Proto().ComputePath(options)
 
 	_ = server.Once("close", func(...any) {
-		s.Close()
+		s.Proto().Close()
 	})
 
 	_ = server.Once("listening", func(...any) {
@@ -424,22 +444,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func abortRequest(ctx *types.HttpContext, codeMessage *types.CodeMessage, errorContext map[string]any) {
 	serverLog.Debug("abortRequest %d, %+v", codeMessage.Code, errorContext)
 	statusCode := http.StatusBadRequest
-	if codeMessage == FORBIDDEN {
+	if codeMessage.Code == FORBIDDEN.Code {
 		statusCode = http.StatusForbidden
 	}
 	message := codeMessage.Message
-	if errorContext != nil {
-		if m, ok := errorContext["message"]; ok {
-			message = utils.TryCast[string](m)
-		}
+	if m, ok := errorContext["message"]; ok {
+		message = utils.TryCast[string](m)
 	}
 	ctx.ResponseHeaders().Set("Content-Type", "application/json")
-	_ = ctx.SetStatusCode(statusCode)
-	if b, err := json.Marshal(types.CodeMessage{Code: codeMessage.Code, Message: message}); err == nil {
-		_, _ = ctx.Write(b)
-		return
-	}
-	_, _ = io.WriteString(ctx, `{"code":400,"message":"Bad request"}`)
+	// CodeMessage contains only an int and a string, which always marshal.
+	body, _ := json.Marshal(types.CodeMessage{Code: codeMessage.Code, Message: message})
+	_, _ = ctx.WriteResponse(statusCode, body)
 }
 
 func (s *server) emitAbortRequest(ctx *types.HttpContext, codeMessage *types.CodeMessage, errorContext map[string]any) {
@@ -453,25 +468,22 @@ func (s *server) emitAbortRequest(ctx *types.HttpContext, codeMessage *types.Cod
 
 // Close the WebSocket connection
 func abortUpgrade(ctx *types.HttpContext, codeMessage *types.CodeMessage, errorContext map[string]any) {
-	_ = ctx.On("error", func(...any) {
-		serverLog.Debug("ignoring error from closed connection")
-	})
-
+	wsConn, wtConn := ctx.Websocket.Load(), ctx.WebTransport.Load()
+	if (wsConn != nil || wtConn != nil) && !ctx.ClaimTransportClose() {
+		return
+	}
 	message := codeMessage.Message
-	if errorContext != nil {
-		if m, ok := errorContext["message"]; ok {
-			message = utils.TryCast[string](m)
-		}
+	if m, ok := errorContext["message"]; ok {
+		message = utils.TryCast[string](m)
 	}
 
-	if ctx.Websocket != nil {
-		defer func() { _ = ctx.Websocket.Close() }()
-		_ = ctx.Websocket.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, message))
-	} else if ctx.WebTransport != nil {
-		_ = ctx.WebTransport.CloseWithError(http.StatusBadRequest, message)
+	if wsConn != nil {
+		defer func() { _ = wsConn.Close() }()
+		_ = wsConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, message))
+	} else if wtConn != nil {
+		_ = wtConn.CloseWithError(http.StatusBadRequest, message)
 	} else {
-		_ = ctx.SetStatusCode(http.StatusBadRequest)
-		_, _ = io.WriteString(ctx, message)
+		_, _ = ctx.WriteResponse(http.StatusBadRequest, []byte(message))
 	}
 }
 

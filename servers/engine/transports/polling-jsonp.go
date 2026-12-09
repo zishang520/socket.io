@@ -16,18 +16,14 @@ import (
 var (
 	rNumber = regexp.MustCompile(`[^0-9]`)
 
-	// OPTIMIZACIÓN: Usar strings.Replacer en lugar de regex.
-	// Es mucho más rápido para reemplazos de cadenas de texto fijas.
-	// Reemplaza "\\n" por "\n" y luego "\n" (que originalmente era \\n) por un salto de línea real.
-	// El orden de los pares es importante: el reemplazo más largo primero.
-	jsonpReplacer = strings.NewReplacer(`\\\\n`, `\n`, `\\n`, "\n")
+	// Match an escaped backslash before matching an escaped newline.
+	jsonpReplacer = strings.NewReplacer(`\\n`, `\n`, `\n`, "\n")
 )
 
 type jsonp struct {
 	Polling
 
 	head string
-	foot string
 }
 
 // JSON-P polling transport.
@@ -51,7 +47,6 @@ func (j *jsonp) Construct(ctx *types.HttpContext) {
 	j.Polling.Construct(ctx)
 
 	j.head = "___eio[" + rNumber.ReplaceAllString(ctx.Query().Peek("j"), "") + "]("
-	j.foot = ");"
 }
 
 func (j *jsonp) OnData(data types.BufferInterface) {
@@ -73,27 +68,18 @@ func (j *jsonp) DoWrite(ctx *types.HttpContext, data types.BufferInterface, opti
 	// JSON is not a strict subset of JavaScript, so directly writing JSON
 	// may result in runtime errors in JS.
 	// See: https://timelessrepo.com/json-isnt-a-javascript-subset
-	payload, err := json.Marshal(data.String())
-	if err != nil {
-		defer callback(err)
-
-		// Respond with 500 Internal Server Error if encoding fails
-		_ = ctx.SetStatusCode(http.StatusInternalServerError)
-		_, _ = ctx.Write(nil)
-		return
-	}
+	payload, _ := json.Marshal(data.String())
 	if len(payload) > types.MaxPayloadSize {
 		defer callback(errors.New("jsonp payload too large"))
 
-		_ = ctx.SetStatusCode(http.StatusInternalServerError)
-		_, _ = ctx.Write(nil)
+		_, _ = ctx.WriteResponse(http.StatusInternalServerError, nil)
 		return
 	}
 
 	// prepare response
-	res := types.NewStringBuffer(make([]byte, 0, len(j.head)+len(payload)+len(j.foot)))
+	res := types.NewStringBuffer(make([]byte, 0, len(j.head)+len(payload)+2))
 	_, _ = res.WriteString(j.head)
 	_, _ = res.Write(payload)
-	_, _ = res.WriteString(j.foot)
+	_, _ = res.WriteString(");")
 	j.Polling.DoWrite(ctx, res, options, callback)
 }

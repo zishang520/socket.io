@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/zishang520/socket.io/parsers/engine/v3/packet"
 	"github.com/zishang520/socket.io/servers/engine/v3/transports"
@@ -62,6 +63,20 @@ func BenchmarkSendPacket(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		socket.sendPacket(packet.MESSAGE, data, options, nil)
-		socket.writeBuffer.Clear()
+		socket.writeBuffer = socket.writeBuffer[:0]
+	}
+}
+
+// Isolate the stream initialization scope, including timer/subscription cleanup.
+// Success does not touch the physical connection, so no network is needed here.
+func BenchmarkTransportInitializationScope(b *testing.B) {
+	ctx := &types.HttpContext{}
+	ctx.Websocket.Store(&types.WebSocketConn{EventEmitter: types.NewEventEmitter()})
+	initialize := func(aborted func() bool) bool { return !aborted() }
+	b.ReportAllocs()
+	for b.Loop() {
+		if !withTransportInitialization(ctx, time.Hour, initialize) {
+			b.Fatal("stream initialization unexpectedly canceled")
+		}
 	}
 }

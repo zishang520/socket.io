@@ -37,7 +37,7 @@ func TestSendPacketCopiesOptions(t *testing.T) {
 	options := &packet.Options{Compress: &compress, WsPreEncodedFrame: frame}
 
 	socket.sendPacket(packet.MESSAGE, strings.NewReader("payload"), options, nil)
-	packets := socket.writeBuffer.AllAndClear()
+	packets := socket.writeBuffer
 	if len(packets) != 1 {
 		t.Fatalf("queued packets = %d, want 1", len(packets))
 	}

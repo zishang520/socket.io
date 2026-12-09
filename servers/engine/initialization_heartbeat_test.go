@@ -16,6 +16,30 @@ import (
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
+func assertSocketInitIdempotent(t *testing.T, conn Socket) {
+	t.Helper()
+	implementation := conn.(*socket)
+	timer := implementation.pingIntervalTimer.Load()
+	if conn.Protocol() == 3 {
+		timer = implementation.pingTimeoutTimer.Load()
+	}
+	if timer == nil {
+		t.Fatal("Socket.Init did not install its heartbeat timer")
+	}
+	var calls sync.WaitGroup
+	for range 16 {
+		calls.Go(conn.Init)
+	}
+	calls.Wait()
+	current := implementation.pingIntervalTimer.Load()
+	if conn.Protocol() == 3 {
+		current = implementation.pingTimeoutTimer.Load()
+	}
+	if current != timer {
+		t.Fatal("repeated Socket.Init replaced its heartbeat timer")
+	}
+}
+
 func TestHeartbeatWaitsForStreamInitialization(t *testing.T) {
 	for _, scenario := range []struct {
 		name     string
@@ -147,6 +171,7 @@ func TestHeartbeatWaitsForStreamInitialization(t *testing.T) {
 			for range 2 {
 				readinessWait(t, heartbeats, "heartbeat after initialization")
 			}
+			assertSocketInitIdempotent(t, conn)
 			// Startup must delay heartbeat, not disable it permanently.
 			respond.Store(false)
 			select {
@@ -161,17 +186,14 @@ func TestHeartbeatWaitsForStreamInitialization(t *testing.T) {
 	}
 }
 
-func TestHeartbeatStartsAfterUpgradeBeforeInitializationReady(t *testing.T) {
+func TestHeartbeatTimerSurvivesTransportUpgrade(t *testing.T) {
 	for _, protocol := range []int{3, 4} {
 		t.Run(fmt.Sprintf("EIO%d", protocol), func(t *testing.T) {
-			ready, resume := make(chan struct{}), make(chan struct{})
 			handled := make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			defer release()
 			opts := config.DefaultServerOptions()
 			opts.SetAllowEIO3(protocol == 3)
-			opts.SetPingInterval(20 * time.Millisecond)
-			opts.SetPingTimeout(80 * time.Millisecond)
+			opts.SetPingInterval(100 * time.Millisecond)
+			opts.SetPingTimeout(200 * time.Millisecond)
 			opts.SetUpgradeTimeout(time.Hour)
 			opts.SetTransports(types.NewSet[transports.TransportCtor](WebSocket))
 			server := NewServer(opts)
@@ -182,19 +204,6 @@ func TestHeartbeatStartsAfterUpgradeBeforeInitializationReady(t *testing.T) {
 			closed := make(chan string, 1)
 			_ = server.On("connection", func(args ...any) {
 				conn := args[0].(Socket)
-				ctx := conn.Request()
-				startHeartbeat := ctx.TakeTransportReady()
-				if startHeartbeat == nil {
-					t.Error("stream initialization did not register heartbeat startup")
-					return
-				}
-				// Pause after reading is released, allowing a real upgrade to
-				// replace the transport before the Socket starts its heartbeat.
-				ctx.SetTransportReady(func() {
-					close(ready)
-					<-resume
-					startHeartbeat()
-				})
 				_ = conn.Once("upgrade", func(...any) { close(upgraded) })
 				_ = conn.Once("heartbeat", func(...any) { heartbeat <- struct{}{} })
 				_ = conn.Once("close", func(args ...any) { closed <- args[0].(string) })
@@ -217,8 +226,14 @@ func TestHeartbeatStartsAfterUpgradeBeforeInitializationReady(t *testing.T) {
 			if _, data, readErr := initial.ReadMessage(); readErr != nil || !strings.HasPrefix(string(data), `0{"`) {
 				t.Fatalf("initial OPEN = %q, error = %v", data, readErr)
 			}
-			readinessWait(t, ready, "initial transport readiness callback")
+			readinessWait(t, handled, "initial Socket.Init and transport.Init")
 			conn := <-connected
+			assertSocketInitIdempotent(t, conn)
+			implementation := conn.(*socket)
+			heartbeatTimer := implementation.pingIntervalTimer.Load()
+			if protocol == 3 {
+				heartbeatTimer = implementation.pingTimeoutTimer.Load()
+			}
 			candidate, _, err := websocket.DefaultDialer.Dial(url+"&sid="+conn.Id(), nil)
 			if err != nil {
 				t.Fatal(err)
@@ -227,10 +242,16 @@ func TestHeartbeatStartsAfterUpgradeBeforeInitializationReady(t *testing.T) {
 			readinessWrite(t, candidate, "2probe")
 			readinessRead(t, candidate, "3probe")
 			readinessWrite(t, candidate, "5")
-			readinessWait(t, upgraded, "transport replacement before initialization notification")
+			readinessWait(t, upgraded, "transport replacement after initial transport Init")
 			closeListeners := conn.ListenerCount("close")
-			release()
-			readinessWait(t, handled, "initial handshake return")
+			assertSocketInitIdempotent(t, conn)
+			currentTimer := implementation.pingIntervalTimer.Load()
+			if protocol == 3 {
+				currentTimer = implementation.pingTimeoutTimer.Load()
+			}
+			if currentTimer != heartbeatTimer {
+				t.Fatal("transport upgrade replaced the Socket heartbeat timer")
+			}
 
 			_ = candidate.SetReadDeadline(time.Now().Add(time.Second))
 			if protocol == 3 {
@@ -247,9 +268,6 @@ func TestHeartbeatStartsAfterUpgradeBeforeInitializationReady(t *testing.T) {
 				readinessWrite(t, candidate, "3")
 			}
 			readinessWait(t, heartbeat, "heartbeat on upgraded transport")
-			if conn.Request().TakeTransportReady() != nil {
-				t.Error("completed initialization retained its readiness callback")
-			}
 			if got := conn.ListenerCount("close"); got != closeListeners {
 				t.Errorf("completed initialization changed close listeners: got %d, want %d", got, closeListeners)
 			}

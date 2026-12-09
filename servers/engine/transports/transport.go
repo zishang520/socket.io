@@ -150,6 +150,9 @@ func (t *transport) Construct(ctx *types.HttpContext) {
 	t.supportsBinary = !ctx.Query().Has("b64")
 }
 
+// Init is a no-op for transports driven by HTTP requests.
+func (t *transport) Init() {}
+
 // Flags the transport as discarded.
 func (t *transport) Discard() {
 	t._discarded.Store(true)
@@ -160,10 +163,15 @@ func (t *transport) OnRequest(req *types.HttpContext) {}
 
 // Closes the transport.
 func (t *transport) Close(fn ...types.Callable) {
-	if t.ReadyState() == "closed" || t.ReadyState() == "closing" {
-		return
+	for {
+		state := t.ReadyState()
+		if state == "closed" || state == "closing" {
+			return
+		}
+		if t._readyState.CompareAndSwap(state, "closing") {
+			break
+		}
 	}
-	t.SetReadyState("closing")
 	var callback types.Callable
 	if len(fn) > 0 {
 		callback = fn[0]
@@ -193,10 +201,9 @@ func (t *transport) OnData(data types.BufferInterface) {
 
 // Called upon transport close.
 func (t *transport) OnClose() {
-	if t.ReadyState() == "closed" {
+	if t._readyState.Swap("closed") == "closed" {
 		return
 	}
-	t.SetReadyState("closed")
 	t.Emit("close")
 }
 
