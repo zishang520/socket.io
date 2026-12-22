@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"sync/atomic"
 
 	"github.com/zishang520/socket.io/parsers/engine/v3/packet"
@@ -80,35 +81,44 @@ func (p *polling) DoOpen() {
 // onPause is called when the transport is paused.
 func (p *polling) Pause(onPause func()) {
 	p.SetReadyState(TransportStatePausing)
+	var once sync.Once
 	pause := func() {
-		clientPollingLog.Debug("paused")
-		p.SetReadyState(TransportStatePaused)
-		onPause()
+		once.Do(func() {
+			clientPollingLog.Debug("paused")
+			p.SetReadyState(TransportStatePaused)
+			onPause()
+		})
 	}
-	if p._polling.Load() || !p.Writable() {
-		var total atomic.Uint32
-		if p._polling.Load() {
-			clientPollingLog.Debug("we are currently polling - waiting to pause")
-			total.Add(1)
-			_ = p.Once("pollComplete", func(...any) {
-				clientPollingLog.Debug("pre-pause polling complete")
-				if total.Add(^uint32(0)) == 0 {
-					pause()
-				}
-			})
+	var (
+		pollDone  atomic.Bool
+		writeDone atomic.Bool
+	)
+	check := func() {
+		if pollDone.Load() && writeDone.Load() {
+			pause()
 		}
-		if !p.Writable() {
-			total.Add(1)
-			_ = p.Once("drain", func(...any) {
-				clientPollingLog.Debug("pre-pause writing complete")
-				if total.Add(^uint32(0)) == 0 {
-					pause()
-				}
-			})
-		}
-	} else {
-		pause()
 	}
+	onPollComplete := func(...any) {
+		clientPollingLog.Debug("pre-pause polling complete")
+		pollDone.Store(true)
+		check()
+	}
+	onDrain := func(...any) {
+		clientPollingLog.Debug("pre-pause writing complete")
+		writeDone.Store(true)
+		check()
+	}
+	_ = p.Once("pollComplete", onPollComplete)
+	_ = p.Once("drain", onDrain)
+	if !p._polling.Load() {
+		p.RemoveListener("pollComplete", onPollComplete)
+		pollDone.Store(true)
+	}
+	if p.Writable() {
+		p.RemoveListener("drain", onDrain)
+		writeDone.Store(true)
+	}
+	check()
 }
 
 // _poll starts a new polling cycle and initiates a new polling request.
