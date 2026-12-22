@@ -110,6 +110,9 @@ func (p *polling) Pause(onPause func()) {
 	}
 	_ = p.Once("pollComplete", onPollComplete)
 	_ = p.Once("drain", onDrain)
+	// Pause is called at most once per polling transport lifetime (during upgrade),
+	// so RemoveListener matching on closure code pointer cannot collide with a
+	// concurrent Pause on the same transport.
 	if !p._polling.Load() {
 		p.RemoveListener("pollComplete", onPollComplete)
 		pollDone.Store(true)
