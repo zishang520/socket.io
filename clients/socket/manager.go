@@ -282,13 +282,17 @@ func (m *Manager) Open(fn func(error)) *Manager {
 	}
 
 	managerLog.Debug("opening %s", m.uri)
-	socket := engine.NewSocket(m.uri, m.opts)
-	m.engine.Store(&socket)
+	// Subscribe before the engine dials: engine.NewSocket dials inside its
+	// constructor, so an immediate dial failure or fast WebSocket open can
+	// emit "error"/"open" before listeners are attached, leaving the manager
+	// stuck in ReadyStateOpening until the connect timeout.
+	socket := engine.MakeSocket()
 	m._readyState.Store(ReadyStateOpening)
 	m.skipReconnect.Store(false)
 
 	// emit `open`
 	openSubDestroy := on(socket, "open", func(...any) {
+		m.engine.Store(&socket)
 		m.onopen(socket)
 		if fn != nil {
 			fn(nil)
@@ -333,6 +337,9 @@ func (m *Manager) Open(fn func(error)) *Manager {
 	}
 
 	m.subs.Push(openSubDestroy, errorSub)
+
+	socket.Construct(m.uri, m.opts)
+	m.engine.Store(&socket)
 
 	return m
 }

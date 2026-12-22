@@ -2,10 +2,14 @@ package socket
 
 import (
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/zishang520/socket.io/clients/engine/v3/transports"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 func newTestManager() *Manager {
@@ -192,5 +196,43 @@ func TestManagerNilOpts(t *testing.T) {
 
 	if m.Opts() == nil {
 		t.Error("Expected Opts() to be non-nil even when constructed with nil")
+	}
+}
+
+func TestManagerOpenReceivesImmediateDialError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	opts := DefaultManagerOptions()
+	opts.SetAutoConnect(false)
+	opts.SetReconnection(false)
+	opts.SetTimeout(10 * time.Second)
+	opts.SetTransports(types.NewSet(transports.WebSocket))
+
+	m := NewManager("http://"+addr, opts)
+	t.Cleanup(m._close)
+
+	errCh := make(chan error, 1)
+	m.Open(func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	})
+
+	select {
+	case got := <-errCh:
+		if got == nil {
+			t.Fatal("expected dial error, got nil")
+		}
+		if got.Error() == "timeout" {
+			t.Fatal("received connect timeout instead of immediate dial error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for immediate dial error callback")
 	}
 }
