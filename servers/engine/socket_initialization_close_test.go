@@ -14,6 +14,38 @@ import (
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
+func TestSocketGracefulCloseDuringOpen(t *testing.T) {
+	for _, protocol := range []int{3, 4} {
+		t.Run(fmt.Sprintf("EIO%d", protocol), func(t *testing.T) {
+			opts := config.DefaultServerOptions()
+			opts.SetPingInterval(20 * time.Millisecond)
+			opts.SetPingTimeout(20 * time.Millisecond)
+			ctx := types.NewHttpContext(httptest.NewRecorder(), httptest.NewRequest("GET", fmt.Sprintf("/?EIO=%d", protocol), nil))
+			t.Cleanup(ctx.Flush)
+
+			s := MakeSocket()
+			t.Cleanup(func() { s.Close(true) })
+			closed := make(chan any, 1)
+			_ = s.Once("open", func(...any) { s.Close(false) })
+			_ = s.Once("close", func(args ...any) { closed <- args[0] })
+
+			// Without a pending GET, the buffered OPEN cannot drain.
+			s.Construct("closing", NewServer(opts), transports.NewPolling(ctx), ctx, protocol)
+			if s.ReadyState() == "open" {
+				t.Fatal("open listener did not initiate graceful close")
+			}
+			select {
+			case reason := <-closed:
+				if reason != "ping timeout" {
+					t.Fatalf("close reason = %v, want ping timeout", reason)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("socket stuck in %q", s.ReadyState())
+			}
+		})
+	}
+}
+
 func TestSocketForceCloseAfterTransportClosed(t *testing.T) {
 	for _, protocol := range []int{3, 4} {
 		for _, state := range []string{"open", "closing"} {

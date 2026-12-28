@@ -76,6 +76,7 @@ func TestUpgradeWaitsForProbeListeners(t *testing.T) {
 
 			opts := config.DefaultServerOptions()
 			opts.SetTransports(types.NewSet[transports.TransportCtor](Polling, builder))
+			opts.SetPerMessageDeflate(&types.PerMessageDeflate{Threshold: 1024})
 			s := NewServer(opts)
 			t.Cleanup(func() { s.Close() })
 			connected := make(chan struct{})
@@ -125,6 +126,9 @@ func TestUpgradeWaitsForProbeListeners(t *testing.T) {
 			readinessRead(t, conn, "4first")
 			readinessRead(t, conn, "4second")
 			readinessWait(t, upgraded, "transport upgrade")
+			if compressed := builder.transport.PerMessageDeflate() != nil; compressed != (ctor == WebSocket) {
+				t.Fatalf("%s permessage-deflate=%v", ctor.Name(), compressed)
+			}
 			if builder.transport.initCalls.Load() != 1 {
 				t.Fatalf("candidate Init calls=%d, want 1", builder.transport.initCalls.Load())
 			}

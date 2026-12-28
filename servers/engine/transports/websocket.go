@@ -161,18 +161,7 @@ func (w *websocket) send(packets []*packet.Packet) {
 			return
 		}
 	}
-	w.Emit("drain")
-	// Drain listeners may close the transport synchronously.
-	if state := w.ReadyState(); state == "closing" || state == "closed" {
-		return
-	}
-	w.SetWritable(true)
-	// Closing may race completion after the first state check.
-	if state := w.ReadyState(); state == "closing" || state == "closed" {
-		w.SetWritable(false)
-		return
-	}
-	w.Emit("ready")
+	onWriteComplete(w)
 }
 
 func buildWSBinaryFrame(data types.BufferInterface) (any, error) {

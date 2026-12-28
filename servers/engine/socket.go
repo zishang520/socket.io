@@ -76,15 +76,18 @@ type socket struct {
 	upgradeState      atomic.Uint32
 	writeBuffer       []*packet.Packet
 	pendingCallbacks  []SendCallback
-	sentCallbackFn    *[][]SendCallback
+	sentCallbacks     [][]SendCallback
+	retiredCallbacks  [][]SendCallback
 	stopControl       types.Callable
 	stopWrites        types.Callable
-	retiredCleanups   map[*transports.Transport]func() types.Callable
+	retired           *transports.Transport
+	stopRetired       types.Callable
 	pingTimeoutTimer  atomic.Pointer[utils.Timer]
 	pingIntervalTimer atomic.Pointer[utils.Timer]
 
-	flushMu  sync.Mutex
-	flushing bool
+	flushMu        sync.Mutex
+	flushing       bool
+	transportReady bool
 }
 
 func (s *socket) Protocol() int {
@@ -167,7 +170,19 @@ func (s *socket) Construct(id string, server BaseServer, transport transports.Tr
 		s.remoteAddress = ctx.Request().RemoteAddr
 	}
 
-	s.setTransport(transport)
+	if !s.setTransport(transport) {
+		return
+	}
+	s.onOpen()
+
+	// Stream heartbeats start after the connection handler returns.
+	// A graceful close from "open" still needs a timeout if OPEN cannot drain.
+	if wsConn == nil && wtConn == nil {
+		s.Init()
+	}
+}
+
+func (s *socket) onOpen() {
 	// Initialization can lose to a transport error or its startup deadline.
 	if !s.readyState.CompareAndSwap("opening", "open") {
 		return
@@ -186,11 +201,7 @@ func (s *socket) Construct(id string, server BaseServer, transport transports.Tr
 		MaxPayload:   opts.MaxHttpBufferSize(),
 	})
 
-	s.sendPacket(
-		packet.OPEN,
-		types.NewStringBuffer(data),
-		nil, nil,
-	)
+	s.sendPacket(packet.OPEN, types.NewStringBuffer(data), nil, nil)
 
 	if i := opts.InitialPacket(); i != nil {
 		// In-memory payloads keep their configured content across connections.
@@ -212,12 +223,8 @@ func (s *socket) Construct(id string, server BaseServer, transport transports.Tr
 		s.sendPacket(packet.MESSAGE, i, nil, nil)
 	}
 
-	if s.ReadyState() != "open" {
-		return
-	}
-	s.Emit("open")
-	if wsConn == nil && wtConn == nil {
-		s.Init()
+	if s.ReadyState() == "open" {
+		s.Emit("open")
 	}
 }
 
@@ -291,10 +298,7 @@ func (s *socket) onError(ref *transports.Transport, err error) {
 	if !s.onClose(ref, "transport error", err) {
 		// A failed write on a retired transport cancels only its callbacks.
 		s.flushMu.Lock()
-		var stop types.Callable
-		if s.active.Load() != ref {
-			stop = s.popRetiredCleanupLocked(ref)
-		}
+		stop := s.popRetiredCleanupLocked(ref)
 		s.flushMu.Unlock()
 		if stop != nil {
 			stop()
@@ -349,53 +353,29 @@ func (s *socket) resetPingTimeout() {
 // Attaches handlers for the given transport.
 func (s *socket) setTransport(transport transports.Transport) bool {
 	ref := &transport
-	var callbackBatches [][]SendCallback
 
 	onError := func(err ...any) {
 		s.onError(ref, slices.TryGetAny[error](err, 0))
 	}
 	onReady := func(...any) {
 		if s.active.Load() == ref {
-			s.flush(false)
+			s.flush()
 		}
 	}
 	onPacket := func(packets ...any) {
 		s.onPacket(ref, slices.TryGetAny[*packet.Packet](packets, 0))
 	}
 	onClose := func(...any) { s.onClose(ref, "transport close") }
-	onDrain := func(...any) {
-		s.flushMu.Lock()
-		if len(callbackBatches) == 0 {
-			s.flushMu.Unlock()
-			return
-		}
-		callbacks := callbackBatches[0]
-		callbackBatches[0] = nil
-		if len(callbackBatches) == 1 {
-			callbackBatches = callbackBatches[:0]
-		} else {
-			callbackBatches = callbackBatches[1:]
-		}
-		var stop types.Callable
-		if len(callbackBatches) == 0 && s.active.Load() != ref {
-			stop = s.popRetiredCleanupLocked(ref)
-		}
-		s.flushMu.Unlock()
-		if stop != nil {
-			stop()
-		}
-		socketLog.Debug("executing batch send callback")
-		for _, fn := range callbacks {
-			fn(transport)
-		}
-	}
+	onDrain := func(...any) { s.onDrain(ref) }
 
 	s.flushMu.Lock()
+	if s.ReadyState() == "closed" {
+		s.flushMu.Unlock()
+		transport.Close()
+		return false
+	}
 	s.transport.Store(ref)
 	s.active.Store(ref)
-	s.sentCallbackFn = &callbackBatches
-	s.stopControl = nil
-	s.stopWrites = nil
 	s.flushMu.Unlock()
 
 	_ = transport.On("error", onError)
@@ -415,34 +395,76 @@ func (s *socket) setTransport(transport transports.Transport) bool {
 	// Publish both lifetimes together. Closing or retirement can finish while
 	// an extension is still registering listeners; those registrations stop here.
 	s.flushMu.Lock()
-	if s.active.Load() == ref && s.ReadyState() != "closed" {
+	attached := s.active.Load() == ref && s.ReadyState() != "closed"
+	if attached {
 		s.stopControl, s.stopWrites = stopControl, stopWrites
-		s.flushMu.Unlock()
-	} else {
-		s.flushMu.Unlock()
+		s.transportReady = true
+	}
+	s.flushMu.Unlock()
+	if !attached {
 		stopControl()
 		stopWrites()
+		return false
 	}
 	// The candidate may have closed after upgrade listeners were removed and
 	// before its active listeners were registered.
 	if state := transport.ReadyState(); state == "closing" || state == "closed" {
 		s.onClose(ref, "transport close")
 	}
-	// Closing can finish before the listener cleanup is published.
-	if s.ReadyState() == "closed" {
-		s.clearTransport()
-		return false
-	}
-	return true
+	return s.ReadyState() != "closed"
 }
 
-// Called with flushMu held; unsubscribe outside the lock.
-func (s *socket) popRetiredCleanupLocked(ref *transports.Transport) types.Callable {
-	if fn := s.retiredCleanups[ref]; fn != nil {
-		delete(s.retiredCleanups, ref)
-		return fn()
+// A late drain belongs to the transport that sent the batch.
+func (s *socket) onDrain(ref *transports.Transport) {
+	s.flushMu.Lock()
+	var batches [][]SendCallback
+	switch ref {
+	case s.active.Load():
+		batches = s.sentCallbacks
+	case s.retired:
+		batches = s.retiredCallbacks
 	}
-	return nil
+	if len(batches) == 0 {
+		s.flushMu.Unlock()
+		return
+	}
+
+	callbacks := batches[0]
+	batches[0] = nil
+	var stop types.Callable
+	if ref == s.retired {
+		s.retiredCallbacks = batches[1:]
+		if len(s.retiredCallbacks) == 0 {
+			stop = s.popRetiredCleanupLocked(ref)
+		}
+	} else if len(batches) == 1 {
+		s.sentCallbacks = batches[:0]
+	} else {
+		s.sentCallbacks = batches[1:]
+	}
+	s.flushMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	socketLog.Debug("executing batch send callback")
+	for _, fn := range callbacks {
+		fn(*ref)
+	}
+	// A transport that stays writable may emit drain without another ready.
+	if len(batches) == 1 && s.ReadyState() == "closing" {
+		s.closeTransport(ref)
+	}
+}
+
+// A socket upgrades at most once. Old write listeners can outlive the handoff.
+// Detach them under flushMu and unsubscribe after unlocking.
+func (s *socket) popRetiredCleanupLocked(ref *transports.Transport) types.Callable {
+	if ref != s.retired {
+		return nil
+	}
+	stop := s.stopRetired
+	s.retired, s.stopRetired, s.retiredCallbacks = nil, nil, nil
+	return stop
 }
 
 // Upgrades socket to the given transport
@@ -468,8 +490,37 @@ func (s *socket) MaybeUpgrade(transport transports.Transport) {
 		}
 		if isProbePingPacket(data) {
 			socketLog.Debug("got probe ping packet, sending pong")
-			// Force a polling cycle through the same owner as application sends.
-			timer := utils.SetInterval(func() { s.flush(true) }, DefaultUpgradeCheckInterval)
+			// Force a polling cycle without taking a GET reserved for application data.
+			check := func() {
+				s.flushMu.Lock()
+				if completed.Load() || s.flushing || !s.transportReady || s.ReadyState() == "closed" {
+					s.flushMu.Unlock()
+					return
+				}
+				if len(s.writeBuffer) > 0 {
+					s.flushMu.Unlock()
+					s.flush()
+					return
+				}
+				t := s.Transport()
+				if t.Name() != transports.POLLING || !t.Writable() {
+					s.flushMu.Unlock()
+					return
+				}
+				s.flushing = true
+				s.sentCallbacks = append(s.sentCallbacks, nil) // NOOP has its own drain.
+				s.flushMu.Unlock()
+
+				socketLog.Debug("writing a noop packet to polling for fast upgrade")
+				t.Send([]*packet.Packet{{Type: packet.NOOP}})
+
+				s.flushMu.Lock()
+				s.flushing = false
+				s.flushMu.Unlock()
+				s.flush()
+			}
+
+			timer := utils.SetInterval(check, DefaultUpgradeCheckInterval)
 			utils.ClearInterval(checkIntervalTimer.Swap(timer))
 			if completed.Load() {
 				utils.ClearInterval(timer)
@@ -496,10 +547,7 @@ func (s *socket) MaybeUpgrade(transport transports.Transport) {
 			return
 		}
 		s.Emit("upgrade", transport)
-		s.flush(false)
-		if s.ReadyState() == "closing" {
-			s.closeTransport()
-		}
+		s.flush()
 	}
 
 	cleanup = func() {
@@ -570,28 +618,18 @@ func isProbePingPacket(data *packet.Packet) bool {
 	return n == 0 && err == io.EOF
 }
 
-// Clears listeners and timers associated with current transport.
+// Detach the current transport. Only an upgrade can leave writes in flight.
 func (s *socket) clearTransport() {
 	s.flushMu.Lock()
 	ref := s.active.Swap(nil)
+	s.transportReady = false
 	stopControl, stopWrites := s.stopControl, s.stopWrites
 	s.stopControl, s.stopWrites = nil, nil
-	batches := s.sentCallbackFn
-	s.sentCallbackFn = nil
-	if ref != nil && stopWrites != nil && batches != nil && len(*batches) > 0 {
-		if s.retiredCleanups == nil {
-			s.retiredCleanups = make(map[*transports.Transport]func() types.Callable)
-		}
-		retainedStop := stopWrites
-		s.retiredCleanups[ref] = func() types.Callable {
-			clear(*batches)
-			*batches = nil
-			stop := retainedStop
-			retainedStop = nil
-			return stop
-		}
+	if len(s.sentCallbacks) > 0 {
+		s.retired, s.stopRetired, s.retiredCallbacks = ref, stopWrites, s.sentCallbacks
 		stopWrites = nil
 	}
+	s.sentCallbacks = nil
 	transport := s.Transport()
 	s.flushMu.Unlock()
 	if stopControl != nil {
@@ -618,31 +656,11 @@ func (s *socket) onClose(ref *transports.Transport, reason string, description .
 		s.flushMu.Unlock()
 		return false
 	}
-	s.active.Store(nil)
-	s.pendingCallbacks = nil
-	if s.sentCallbackFn != nil {
-		clear(*s.sentCallbackFn)
-		*s.sentCallbackFn = nil
-		s.sentCallbackFn = nil
-	}
-	stops := make([]types.Callable, 0, 2+len(s.retiredCleanups))
-	if s.stopControl != nil {
-		stops = append(stops, s.stopControl)
-		s.stopControl = nil
-	}
-	if s.stopWrites != nil {
-		stops = append(stops, s.stopWrites)
-		s.stopWrites = nil
-	}
-	for _, cleanup := range s.retiredCleanups {
-		stops = append(stops, cleanup())
-	}
-	s.retiredCleanups = nil
+	s.pendingCallbacks, s.sentCallbacks = nil, nil
+	stopRetired := s.popRetiredCleanupLocked(s.retired)
 	s.flushMu.Unlock()
-	for _, stop := range stops {
-		if stop != nil {
-			stop()
-		}
+	if stopRetired != nil {
+		stopRetired()
 	}
 
 	// clear timers
@@ -657,7 +675,7 @@ func (s *socket) onClose(ref *transports.Transport, reason string, description .
 		s.flushMu.Unlock()
 	}()
 
-	s.Transport().Close()
+	s.clearTransport()
 	s.Emit("close", reason, slices.TryGet(description, 0))
 	return true
 }
@@ -727,33 +745,21 @@ func (s *socket) sendPacket(
 		}
 		s.flushMu.Unlock()
 
-		s.flush(false)
+		s.flush()
 	}
 }
 
 // Attempts to flush the packets buffer.
-func (s *socket) flush(forcePollingCycle bool) {
+func (s *socket) flush() {
 	s.flushMu.Lock()
 	if s.flushing {
 		s.flushMu.Unlock()
 		return
 	}
 	s.flushing = true
-	if forcePollingCycle && len(s.writeBuffer) == 0 && s.ReadyState() != "closed" {
+	for len(s.writeBuffer) > 0 && s.transportReady && s.ReadyState() != "closed" {
 		t := s.Transport()
-		if s.active.Load() != nil && s.stopWrites != nil && t.Name() == transports.POLLING && t.Writable() {
-			// Share the flush owner so a probe cannot consume a poll reserved
-			// by an application batch. Its drain also owns one FIFO slot.
-			*s.sentCallbackFn = append(*s.sentCallbackFn, nil)
-			s.flushMu.Unlock()
-			socketLog.Debug("writing a noop packet to polling for fast upgrade")
-			t.Send([]*packet.Packet{{Type: packet.NOOP}})
-			s.flushMu.Lock()
-		}
-	}
-	for {
-		t := s.Transport()
-		if s.ReadyState() == "closed" || len(s.writeBuffer) == 0 || s.active.Load() == nil || s.stopWrites == nil || !t.Writable() {
+		if !t.Writable() {
 			break
 		}
 		// Keep event arguments stable while later sends append to the buffer.
@@ -768,13 +774,13 @@ func (s *socket) flush(forcePollingCycle bool) {
 		// A listener can synchronously upgrade or close the socket. Commit
 		// only the selected prefix after confirming the current active transport.
 		t = s.Transport()
-		if s.ReadyState() == "closed" || s.active.Load() == nil || s.stopWrites == nil || !t.Writable() {
+		if s.ReadyState() == "closed" || !s.transportReady || !t.Writable() {
 			break
 		}
 		callbacks := append([]SendCallback(nil), s.pendingCallbacks[:callbackCount]...)
 		s.pendingCallbacks = stdslices.Delete(s.pendingCallbacks, 0, callbackCount)
 		s.writeBuffer = stdslices.Delete(s.writeBuffer, 0, len(packets))
-		*s.sentCallbackFn = append(*s.sentCallbackFn, callbacks)
+		s.sentCallbacks = append(s.sentCallbacks, callbacks)
 		s.flushMu.Unlock()
 
 		t.Send(packets)
@@ -783,10 +789,10 @@ func (s *socket) flush(forcePollingCycle bool) {
 		s.flushMu.Lock()
 	}
 	s.flushing = false
-	closeTransport := s.ReadyState() == "closing" && len(s.writeBuffer) == 0
+	closeTransport := s.ReadyState() == "closing"
 	s.flushMu.Unlock()
 	if closeTransport {
-		s.closeTransport()
+		s.closeTransport(s.active.Load())
 	}
 }
 
@@ -817,20 +823,26 @@ func (s *socket) Close(discard bool) {
 		return
 	}
 
+	s.closeTransport(s.active.Load())
+}
+
+func (s *socket) closeTransport(ref *transports.Transport) {
 	s.flushMu.Lock()
-	if s.flushing || len(s.writeBuffer) > 0 {
-		// The flushing owner closes after draining the final buffered batch.
+	// A send callback may have upgraded the socket before returning.
+	if ref == nil || s.active.Load() != ref || s.flushing || len(s.writeBuffer) > 0 {
 		s.flushMu.Unlock()
 		return
 	}
+	t := *ref
+	pending := len(s.sentCallbacks) > 0
 	s.flushMu.Unlock()
-
-	socketLog.Debug("the buffer is empty, closing the transport right away")
-	s.closeTransport()
-}
-
-// Closes the underlying transport.
-func (s *socket) closeTransport() {
+	// Stream Send only queues a write. Wait for the final drain.
+	if pending {
+		switch t.Name() {
+		case transports.WEBSOCKET, transports.WEBTRANSPORT:
+			return
+		}
+	}
 	socketLog.Debug("closing the transport")
-	s.Transport().Close(func() { s.OnClose("forced close") })
+	t.Close(func() { s.OnClose("forced close") })
 }

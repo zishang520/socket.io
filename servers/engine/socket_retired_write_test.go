@@ -87,10 +87,10 @@ func TestRetiredWebSocketWriteFailureReleasesItsBinding(t *testing.T) {
 	implementation := conn.(*socket)
 	implementation.flushMu.Lock()
 	active := implementation.active.Load()
-	retired := len(implementation.retiredCleanups)
+	retired := implementation.retired != nil || implementation.stopRetired != nil
 	implementation.flushMu.Unlock()
-	if active == nil || retired != 0 || old.ListenerCount("error") != 0 || old.ListenerCount("drain") != 0 {
-		t.Fatalf("failed retired write retained binding or callbacks: active=%v retired=%d error=%d drain=%d", active != nil, retired, old.ListenerCount("error"), old.ListenerCount("drain"))
+	if active == nil || retired || old.ListenerCount("error") != 0 || old.ListenerCount("drain") != 0 {
+		t.Fatalf("failed retired write retained binding or callbacks: active=%v retired=%v error=%d drain=%d", active != nil, retired, old.ListenerCount("error"), old.ListenerCount("drain"))
 	}
 	if rawCloses.Load() != 1 || oldCallbacks.Load() != 0 || newCallbacks.Load() != 0 || conn.ReadyState() != "open" {
 		t.Fatalf("late write affected current connection: raw closes=%d old callbacks=%d new callbacks=%d state=%s", rawCloses.Load(), oldCallbacks.Load(), newCallbacks.Load(), conn.ReadyState())

@@ -125,6 +125,82 @@ func TestSocketIgnoresRetiredTransportEvents(t *testing.T) {
 	}
 }
 
+func TestSocketGracefulCloseOnDrainWithoutReady(t *testing.T) {
+	for _, name := range []string{transports.WEBSOCKET, transports.WEBTRANSPORT} {
+		t.Run(name, func(t *testing.T) {
+			old := newBindingTestTransport(transports.POLLING)
+			s := newBindingTestSocket(old)
+			defer s.Close(true)
+			s.Send(strings.NewReader("old"), nil, nil)
+			current := newBindingTestTransport(name)
+			s.MaybeUpgrade(current)
+			current.Emit("packet", &packet.Packet{Type: packet.UPGRADE})
+
+			var events []string
+			_ = s.On("close", func(...any) { events = append(events, "close") })
+			for _, msg := range []string{"first", "last"} {
+				s.Send(strings.NewReader(msg), nil, func(transports.Transport) {
+					events = append(events, msg)
+				})
+			}
+			s.Close(false)
+			old.Emit("drain")
+			current.Emit("drain")
+			if s.ReadyState() != "closing" || strings.Join(events, ",") != "first" {
+				t.Fatalf("before final drain: state=%s events=%v", s.ReadyState(), events)
+			}
+			// An always-writable transport need not emit another ready event.
+			current.Emit("drain")
+			if s.ReadyState() != "closed" || strings.Join(events, ",") != "first,last,close" {
+				t.Fatalf("after final drain: state=%s events=%v", s.ReadyState(), events)
+			}
+		})
+	}
+}
+
+func TestSocketRetiredDrainKeepsBatchOrder(t *testing.T) {
+	old := newBindingTestTransport(transports.POLLING)
+	s := newBindingTestSocket(old)
+	defer s.Close(true)
+	var completed []string
+	for _, msg := range []string{"first", "second"} {
+		s.Send(strings.NewReader(msg), nil, func(sender transports.Transport) {
+			if sender != old {
+				t.Error("callback ran on the wrong transport")
+			}
+			completed = append(completed, msg)
+		})
+	}
+	candidate := newBindingTestTransport(transports.WEBSOCKET)
+	s.MaybeUpgrade(candidate)
+	candidate.Emit("packet", &packet.Packet{Type: packet.UPGRADE})
+	s.Send(strings.NewReader("new"), nil, func(transports.Transport) {
+		completed = append(completed, "new")
+	})
+	old.Emit("drain")
+	candidate.Emit("drain")
+	old.Emit("drain")
+	if got := strings.Join(completed, ","); got != "first,new,second" {
+		t.Fatalf("callback order = %q", got)
+	}
+	if old.ListenerCount("drain") != 0 || old.ListenerCount("error") != 0 {
+		t.Fatal("last drain retained old write listeners")
+	}
+}
+
+func TestSocketClosedDuringHandoffRejectsCandidate(t *testing.T) {
+	old := newBindingTestTransport(transports.POLLING)
+	s := newBindingTestSocket(old)
+	candidate := newBindingTestTransport(transports.WEBSOCKET)
+	_ = old.Once("close", func(...any) { s.Close(true) })
+	_ = s.Once("upgrade", func(...any) { t.Error("upgrade after close") })
+	s.MaybeUpgrade(candidate)
+	candidate.Emit("packet", &packet.Packet{Type: packet.UPGRADE})
+	if s.ReadyState() != "closed" || candidate.ReadyState() != "closed" || s.Transport() != old {
+		t.Fatal("closed socket published or retained the candidate")
+	}
+}
+
 func TestSocketCandidateClosesDuringHandoff(t *testing.T) {
 	old := newBindingTestTransport(transports.POLLING)
 	old.closingStarted, old.closeResume = make(chan struct{}), make(chan struct{})
@@ -307,10 +383,10 @@ func TestSocketCancelsFailedOrClosedBindingCallbacks(t *testing.T) {
 			}
 			s.flushMu.Lock()
 			active := s.active.Load()
-			retired := len(s.retiredCleanups)
+			retired := s.retired != nil || s.stopRetired != nil
 			s.flushMu.Unlock()
-			if (closeSocket && (active != nil || retired != 0)) || (!closeSocket && (active == nil || retired != 0)) {
-				t.Fatalf("retained transports active=%v retired=%d", active != nil, retired)
+			if (closeSocket && (active != nil || retired)) || (!closeSocket && (active == nil || retired)) {
+				t.Fatalf("retained transports active=%v retired=%v", active != nil, retired)
 			}
 		})
 	}

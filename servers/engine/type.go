@@ -66,8 +66,8 @@ type (
 		Close() BaseServer
 		// Protected
 		Cleanup()
-		// generate a socket id.
-		// Overwrite this method to generate your custom socket id
+		// GenerateId returns a session ID. Custom implementations must ensure
+		// uniqueness across active sessions and concurrent handshakes.
 		GenerateId(*types.HttpContext) string
 		// Protected
 		//

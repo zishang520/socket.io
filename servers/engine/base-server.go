@@ -3,6 +3,7 @@ package engine
 
 import (
 	"net/http"
+	stdslices "slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -193,7 +194,7 @@ func (bs *baseServer) Verify(ctx *types.HttpContext, upgrade bool) (*types.CodeM
 
 	// sid check
 	sid := query.Peek("sid")
-	if len(sid) > 0 {
+	if sid != "" {
 		// Registered sessions may use a custom GenerateId format.
 		socket, ok := bs.clients.Load(sid)
 		if !ok {
@@ -239,8 +240,7 @@ func (bs *baseServer) Use(fn Middleware) {
 // Apply the middlewares to the request.
 func (bs *baseServer) ApplyMiddlewares(ctx *types.HttpContext, callback func(error)) {
 	bs.middlewareMu.RLock()
-	middlewares := make([]Middleware, len(bs.middlewares))
-	copy(middlewares, bs.middlewares)
+	middlewares := stdslices.Clone(bs.middlewares)
 	bs.middlewareMu.RUnlock()
 
 	if len(middlewares) == 0 {
@@ -284,8 +284,7 @@ func (bs *baseServer) Close() BaseServer {
 func (bs *baseServer) Cleanup() {
 }
 
-// generate a socket id.
-// Overwrite this method to generate your custom socket id
+// GenerateId returns a new session ID.
 func (bs *baseServer) GenerateId(*types.HttpContext) string {
 	return utils.Base64Id().GenerateId()
 }
@@ -340,18 +339,21 @@ func (bs *baseServer) Handshake(transportName string, ctx *types.HttpContext) (*
 			return false
 		}
 
-		if transports.POLLING == transportName {
+		switch transportName {
+		case transports.POLLING:
 			transport.SetMaxHttpBufferSize(bs.opts.MaxHttpBufferSize())
 			transport.SetHttpCompression(bs.opts.HttpCompression())
-		} else if transports.WEBSOCKET == transportName {
+		case transports.WEBSOCKET:
 			transport.SetPerMessageDeflate(bs.opts.PerMessageDeflate())
 		}
 
 		_ = transport.On("headers", func(args ...any) {
 			headers, req := slices.TryGetAny[*types.ParameterBag](args, 0), slices.TryGetAny[*types.HttpContext](args, 1)
 			if req.Query().Peek("sid") == "" {
-				if cookie := bs.opts.Cookie(); cookie != nil {
-					headers.Set("Set-Cookie", serializeCookie(cookie, id))
+				if options := bs.opts.Cookie(); options != nil {
+					cookie := *options
+					cookie.Value = id
+					headers.Set("Set-Cookie", cookie.String())
 				}
 				bs.Emit("initial_headers", headers, req)
 			}
@@ -396,13 +398,6 @@ func (bs *baseServer) Handshake(transportName string, ctx *types.HttpContext) (*
 	socket.Init()
 	transport.Init()
 	return nil, transport
-}
-
-// serializeCookie keeps the response value separate from shared cookie attributes.
-func serializeCookie(options *http.Cookie, value string) string {
-	cookie := *options
-	cookie.Value = value
-	return cookie.String()
 }
 
 // withTransportInitialization bounds connection setup and claims its completion.

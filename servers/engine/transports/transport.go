@@ -8,6 +8,7 @@ import (
 	"github.com/zishang520/socket.io/parsers/engine/v3/parser"
 	"github.com/zishang520/socket.io/servers/engine/v3/errors"
 	"github.com/zishang520/socket.io/v3/pkg/log"
+	"github.com/zishang520/socket.io/v3/pkg/slices"
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
@@ -120,8 +121,8 @@ func (t *transport) HttpCompression() *types.HttpCompression {
 
 func (t *transport) SetHttpCompression(httpCompression *types.HttpCompression) {
 	t.httpCompression = httpCompression
-
 }
+
 func (t *transport) PerMessageDeflate() *types.PerMessageDeflate {
 	return t.perMessageDeflate
 }
@@ -140,7 +141,7 @@ func (t *transport) SetMaxHttpBufferSize(maxHttpBufferSize int64) {
 
 // Transport Construct.
 func (t *transport) Construct(ctx *types.HttpContext) {
-	if eio, ok := ctx.Query().Get("EIO"); ok && eio == "4" {
+	if ctx.Query().Peek("EIO") == "4" {
 		t.parser = parser.Parserv4()
 	} else {
 		t.parser = parser.Parserv3()
@@ -172,11 +173,7 @@ func (t *transport) Close(fn ...types.Callable) {
 			break
 		}
 	}
-	var callback types.Callable
-	if len(fn) > 0 {
-		callback = fn[0]
-	}
-	t._proto_.DoClose(callback)
+	t._proto_.DoClose(slices.TryGet(fn, 0))
 }
 
 // Called with a transport error.
@@ -197,6 +194,22 @@ func (t *transport) OnPacket(packet *packet.Packet) {
 func (t *transport) OnData(data types.BufferInterface) {
 	p, _ := t.parser.DecodePacket(data)
 	t.OnPacket(p)
+}
+
+// Stream transports finish a batch before accepting the next one.
+func onWriteComplete(t Transport) {
+	t.Emit("drain")
+	// Drain listeners may close the transport synchronously.
+	if state := t.ReadyState(); state == "closing" || state == "closed" {
+		return
+	}
+	t.SetWritable(true)
+	// Closing may race completion after the first state check.
+	if state := t.ReadyState(); state == "closing" || state == "closed" {
+		t.SetWritable(false)
+		return
+	}
+	t.Emit("ready")
 }
 
 // Called upon transport close.

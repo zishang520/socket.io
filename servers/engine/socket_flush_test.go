@@ -146,7 +146,7 @@ func TestSocketCloseDuringSend(t *testing.T) {
 				if s.ReadyState() != "closed" || closes.Load() != 1 {
 					t.Fatalf("close state=%s events=%d", s.ReadyState(), closes.Load())
 				}
-				if len(s.writeBuffer) != 0 || len(s.pendingCallbacks) != 0 || s.active.Load() != nil || len(s.retiredCleanups) != 0 {
+				if len(s.writeBuffer) != 0 || len(s.pendingCallbacks) != 0 || s.active.Load() != nil || s.retired != nil || s.stopRetired != nil {
 					t.Fatal("closed socket retained outgoing packets or callbacks")
 				}
 			})

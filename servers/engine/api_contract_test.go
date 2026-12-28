@@ -11,6 +11,24 @@ import (
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
+func TestDefaultAttachPreservesStaticRoutes(t *testing.T) {
+	server := types.NewWebServer(http.NotFoundHandler())
+	server.Handle("/engine.io/assets/", http.NotFoundHandler())
+	s := engine.Attach(server, nil)
+	defer s.Close()
+
+	for path, want := range map[string]string{
+		"/engine.io":               "/engine.io",
+		"/engine.io/":              "",
+		"/engine.io/assets/app.js": "/engine.io/assets/",
+	} {
+		_, pattern := server.Handler(httptest.NewRequest(http.MethodGet, path, nil))
+		if pattern != want {
+			t.Errorf("%s matched %q, want %q", path, pattern, want)
+		}
+	}
+}
+
 type attachedPrototypeServer struct {
 	engine.Server
 	paths, closes int

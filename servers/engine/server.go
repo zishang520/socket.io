@@ -136,8 +136,6 @@ func (s *server) HandleRequest(ctx *types.HttpContext) {
 
 // Handles an Engine.IO HTTP Upgrade.
 func (s *server) HandleUpgrade(ctx *types.HttpContext) {
-	// A request owns one upgrade continuation. Cancellation can retire a
-	// pending middleware, but cannot return its writer while it is in use.
 	var claimed atomic.Bool
 	completed := make(chan struct{})
 	s.Proto().ApplyMiddlewares(ctx, func(err error) {
@@ -200,6 +198,12 @@ func (s *server) HandleUpgrade(ctx *types.HttpContext) {
 		conn.SetReadLimit(s.Opts().MaxHttpBufferSize())
 		s.onWebSocket(ctx, &types.WebSocketConn{EventEmitter: types.NewEventEmitter(), Conn: conn})
 	})
+	waitForUpgrade(ctx, &claimed, completed)
+}
+
+// Cancellation can retire a pending upgrade, but an active callback must
+// finish using the ResponseWriter before the HTTP handler returns.
+func waitForUpgrade(ctx *types.HttpContext, claimed *atomic.Bool, completed <-chan struct{}) {
 	select {
 	case <-completed:
 	case <-ctx.Done():
@@ -209,7 +213,7 @@ func (s *server) HandleUpgrade(ctx *types.HttpContext) {
 	}
 }
 
-// Called upon a ws.io connection.
+// Called after the WebSocket handshake.
 func (s *server) onWebSocket(ctx *types.HttpContext, wsc *types.WebSocketConn) {
 	query := ctx.Query()
 	transportName := query.Peek("transport")
@@ -225,7 +229,7 @@ func (s *server) onWebSocket(ctx *types.HttpContext, wsc *types.WebSocketConn) {
 	// keep a reference to the ws.Socket
 	ctx.Websocket.Store(wsc)
 
-	if len(id) == 0 {
+	if id == "" {
 		if codeMessage, t := s.Proto().Handshake(transportName, ctx); t == nil {
 			abortUpgrade(ctx, codeMessage, nil)
 		}
@@ -265,7 +269,12 @@ func (s *server) prepareUpgrade(transportName string, ctx *types.HttpContext, cl
 		if state := transport.ReadyState(); aborted() || state == "closing" || state == "closed" {
 			return false
 		}
-		transport.SetPerMessageDeflate(s.Opts().PerMessageDeflate())
+		if transport.Protocol() != client.Protocol() {
+			return false
+		}
+		if transportName == transports.WEBSOCKET {
+			transport.SetPerMessageDeflate(s.Opts().PerMessageDeflate())
+		}
 		client.MaybeUpgrade(transport)
 		return true
 	}) {
@@ -288,6 +297,7 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 			return
 		}
 		defer close(completed)
+		// Middleware may resume after the response ended or the request was canceled.
 		if ctx.IsDone() || ctx.Context().Err() != nil {
 			return
 		}
@@ -297,13 +307,7 @@ func (s *server) OnWebTransportSession(ctx *types.HttpContext, wt *webtransport.
 		}
 		s.onWebTransportSession(ctx, wt)
 	})
-	select {
-	case <-completed:
-	case <-ctx.Done():
-		if !claimed.CompareAndSwap(false, true) {
-			<-completed
-		}
-	}
+	waitForUpgrade(ctx, &claimed, completed)
 }
 
 func (s *server) onWebTransportSession(ctx *types.HttpContext, wt *webtransport.Server) {

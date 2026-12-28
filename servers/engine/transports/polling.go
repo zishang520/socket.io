@@ -180,11 +180,7 @@ func (p *polling) onPollRequest(ctx *types.HttpContext) {
 	// if we're still writable but had a pending close, trigger an empty send
 	if p.Writable() && p.shouldClose.Load() != nil {
 		pollingLog.Debug("triggering empty send to append close packet")
-		p.Send([]*packet.Packet{
-			{
-				Type: packet.NOOP,
-			},
-		})
+		p.Send([]*packet.Packet{{Type: packet.NOOP}})
 	}
 }
 
@@ -415,7 +411,7 @@ func (p *polling) OnData(data types.BufferInterface) {
 
 	packets, err := p.Parser().DecodePayload(data)
 	for _, packetData := range packets {
-		if packet.CLOSE == packetData.Type {
+		if packetData.Type == packet.CLOSE {
 			pollingLog.Debug("got xhr close packet")
 			p.OnClose()
 			return
@@ -435,11 +431,7 @@ func (p *polling) OnClose() {
 	p.reqMu.Lock()
 	if p.Writable() {
 		// close pending poll request
-		p.enqueueLocked([]*packet.Packet{
-			{
-				Type: packet.NOOP,
-			},
-		})
+		p.enqueueLocked([]*packet.Packet{{Type: packet.NOOP}})
 	}
 	// Always tear down the write queue, even on ungraceful disconnects
 	// where DoClose never runs. See the matching override on websocket
@@ -472,9 +464,7 @@ func (p *polling) enqueueLocked(packets []*packet.Packet) {
 func (p *polling) send(packets []*packet.Packet) {
 	if shouldClose := p.shouldClose.Swap(nil); shouldClose != nil {
 		pollingLog.Debug("appending close packet to payload")
-		packets = append(packets, &packet.Packet{
-			Type: packet.CLOSE,
-		})
+		packets = append(packets, &packet.Packet{Type: packet.CLOSE})
 		(*shouldClose)()
 	}
 
@@ -671,11 +661,7 @@ func (p *polling) DoClose(fn types.Callable) {
 	// Otherwise a newly writable GET can miss the pending close entirely.
 	p.reqMu.Lock()
 	if p.Writable() {
-		p.enqueueLocked([]*packet.Packet{
-			{
-				Type: packet.CLOSE,
-			},
-		})
+		p.enqueueLocked([]*packet.Packet{{Type: packet.CLOSE}})
 	} else if !p.Discarded() && !p.writeQueue.IsShuttingDown() {
 		closeTimeoutTimer := utils.SetTimeout(onClose, p.closeTimeout)
 		p.shouldClose.Store(new(func() {

@@ -64,7 +64,6 @@ func (w *webTransport) Construct(ctx *types.HttpContext) {
 	})
 
 	w.SetWritable(true)
-	w.SetPerMessageDeflate(nil)
 }
 
 // Init starts reading once the transport's listeners are ready.
@@ -143,7 +142,7 @@ func (w *webTransport) Send(packets []*packet.Packet) {
 func (w *webTransport) send(packets []*packet.Packet) {
 	for _, packet := range packets {
 		var err error
-		if options := packet.Options; options != nil && options.WsPreEncodedFrame != nil && w.PerMessageDeflate() == nil {
+		if options := packet.Options; options != nil && options.WsPreEncodedFrame != nil {
 			var prepared *webtransport.PreparedMessage
 			prepared, err = webTransportPreparedMessage(packet)
 			if err == nil {
@@ -162,18 +161,7 @@ func (w *webTransport) send(packets []*packet.Packet) {
 			return
 		}
 	}
-	w.Emit("drain")
-	// Drain listeners may close the transport synchronously.
-	if state := w.ReadyState(); state == "closing" || state == "closed" {
-		return
-	}
-	w.SetWritable(true)
-	// Closing may race completion after the first state check.
-	if state := w.ReadyState(); state == "closing" || state == "closed" {
-		w.SetWritable(false)
-		return
-	}
-	w.Emit("ready")
+	onWriteComplete(w)
 }
 
 func buildWTBinaryFrame(data types.BufferInterface) (any, error) {
