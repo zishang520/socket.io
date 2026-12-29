@@ -339,10 +339,7 @@ func (n *namespace) _doConnect(socket *Socket, fn func(*Socket)) {
 	// fires before user-set events to prevent state order
 	// violations (such as a disconnection before the connection
 	// logic is complete)
-	socket._onconnect()
-	if fn != nil {
-		fn(socket)
-	}
+	socket._onconnect(fn)
 
 	// fire user-set events
 	n.EmitReserved("connect", socket)
