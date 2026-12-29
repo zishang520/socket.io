@@ -229,3 +229,40 @@ func TestFirstConnectWaitsForListeners(t *testing.T) {
 		}
 	}
 }
+
+func TestClientRegisteredBeforeConnectAck(t *testing.T) {
+	eio := engine.NewServer(nil)
+	server := NewServer(nil, nil)
+	registered := make(chan bool, 1)
+	server.Use(func(socket *Socket, next func(*ExtendedError)) {
+		// Observe the first outgoing packet at creation, before it can reach
+		// the peer. An immediate reply must already have a dispatch target.
+		_ = socket.Conn().Once("packetCreate", func(...any) {
+			client := socket.Client()
+			byName, _ := client.nsps.Load(socket.Nsp().Name())
+			byID, _ := client.sockets.Load(socket.Id())
+			registered <- byName == socket && byID == socket
+		})
+		next(nil)
+	})
+	server.Bind(eio)
+	peer, _ := initializationSocketPeer(t, eio, server, func() {})
+	_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, data, err := peer.ReadMessage(); err != nil || !strings.HasPrefix(string(data), "0{") {
+		t.Fatalf("expected OPEN, got %q, err = %v", data, err)
+	}
+	if err := peer.WriteMessage(websocket.TextMessage, []byte("40")); err != nil {
+		t.Fatal(err)
+	}
+	if _, data, err := peer.ReadMessage(); err != nil || !strings.HasPrefix(string(data), "40{") {
+		t.Fatalf("expected CONNECT ack, got %q, err = %v", data, err)
+	}
+	select {
+	case ok := <-registered:
+		if !ok {
+			t.Fatal("CONNECT ack created before client registered socket")
+		}
+	default:
+		t.Fatal("CONNECT ack was not observed")
+	}
+}

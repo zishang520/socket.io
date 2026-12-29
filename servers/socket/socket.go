@@ -458,12 +458,18 @@ func (s *Socket) leaveAll() {
 // middleware execution (ie authorization).
 // Socket is added to namespace array before
 // call to join, so adapters can access it.
-func (s *Socket) _onconnect() {
+func (s *Socket) _onconnect(register func(*Socket)) {
 	socketLog.Debug("socket connected - writing packet")
 
 	s.connected.Store(true)
 
 	s.Join(Room(s.id))
+
+	// Register the connected socket before the peer can reply to CONNECT.
+	if register != nil {
+		register(s)
+	}
+
 	if s.Conn().Protocol() == 3 {
 		s.packet(&parser.Packet{
 			Type: parser.CONNECT,
